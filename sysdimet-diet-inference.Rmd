@@ -1,0 +1,1508 @@
+---
+title: "Personal recommendation"
+output: html_notebook
+---
+
+```{r setup, include=FALSE}
+library(knitr)
+library(kableExtra) # for HTML and Latex tables
+
+knitr::opts_chunk$set(echo = TRUE, fig.align="center", fig.pos = 'H')
+
+# this allows using tikz rendering for plots with "dev=tikz"
+knit_hooks$set(plot = function(x, options) {
+  if ('tikz' %in% options$dev && !options$external) {
+    hook_plot_tex(x, options)
+  } else hook_plot_md(x, options)
+})
+
+# Fix seed for random number generator for getting consistent results in kmeans etc.
+fixed_seed <- 678
+
+# Load common MEBN package
+source("mebn/v3/MEBNv3.r")
+
+```
+
+```{r data_loading, echo=FALSE, message=FALSE}
+library(dplyr)
+
+# Read the data description
+diet_datadesc <- read.csv(file="data/diet_data_description.csv", header = TRUE, sep = ";", dec=",")
+
+sysdimet_datadesc <- diet_datadesc[diet_datadesc$Sysdimet %in% TRUE,]
+
+# Data preprocessing
+
+# sysdimet <- read.csv(file="data/SYSDIMET.csv", sep=";", dec=",")
+# 
+# sysdimet$SUBJECT_ID <- factor(sysdimet$SUBJECT_ID)
+# sysdimet$kolestrolilaakitys <- factor(sysdimet$kolestrolilaakitys)
+# 
+# sysdimet_ika <- read.csv(file="data/SYSDIMET_ika.csv", sep=";", dec=",")
+# sysdimet_ika <- unique(sysdimet_ika)
+# sysdimet_ika$SUBJECT_ID <- factor(sysdimet_ika$SUBJECT_ID)
+# sysdimet2 <- sysdimet %>% inner_join(sysdimet_ika, by="SUBJECT_ID")
+# 
+# sysdimet2$energiakj <- sysdimet2$energia # Sysdimet-artikkelin mukaan energia on kilojouleina
+# 
+# sysdimet2$mufaepros <- sysdimet2$mufa * 37 / sysdimet2$energiakj * 100 # Rasvan energiakerroin on 37 kJ/g (9 kcal/g)
+# sysdimet2$pufaepros <- sysdimet2$pufa * 37 / sysdimet2$energiakj * 100 # Rasvan energiakerroin on 37 kJ/g (9 kcal/g)
+# sysdimet2$safaepros <- sysdimet2$safa * 37 / sysdimet2$energiakj * 100 # Rasvan energiakerroin on 37 kJ/g (9 kcal/g)
+# sysdimet2$hhepros <- sysdimet2$hhydr * 17 / sysdimet2$energiakj * 100 # Hiilihydraatin energiakerroin on 17 kJ/g (4 kcal/g)
+# sysdimet2$protepros <- sysdimet2$prot * 17 / sysdimet2$energiakj * 100 # Proteiinin energiakerroin on 17 kJ/g (4 kcal/g)
+# sysdimet2$kuituepros <- sysdimet2$kuitu * 17 / sysdimet2$energiakj * 100 # Kuidun energiakerroin on 8 kJ/g (2 kcal/g)
+# sysdimet2$kuituepros <- sysdimet2$kuitu * 17 / sysdimet2$energiakj * 100 # Kuidun energiakerroin on 8 kJ/g (2 kcal/g)
+# sysdimet2$kuituepros <- sysdimet2$kuitu * 17 / sysdimet2$energiakj * 100 # Kuidun energiakerroin on 8 kJ/g (2 kcal/g)
+# 
+# sysdimet2$kuituepros <- sysdimet2$kuitu * 17 / sysdimet2$energiakj * 100 # Kuidun energiakerroin on 8 kJ/g (2 kcal/g)
+# 
+# sysdimet2$linoliepros <- sysdimet2$linoli * 37 / sysdimet2$energiakj * 100 # Rasvahappojen energia-arvo on 37 kJ/g
+# sysdimet2$linoleeniepros <- sysdimet2$linoleeni * 37 / sysdimet2$energiakj * 100 # Rasvahappojen energia-arvo on 37 kJ/g
+# sysdimet2$sakkaroosiepros <- sysdimet2$sakkaroosi * 17 / sysdimet2$energiakj * 100 # Sakkaroosin energia-arvo on 17 kJ/g (4 kcal/g)
+# 
+# sysdimet2 <- sysdimet2[order(sysdimet2$SUBJECT_ID, sysdimet2$WEEK),]
+# 
+# write.csv2(sysdimet2, "data/SYSDIMET_epros.csv", row.names = FALSE)
+
+sysdimet <- read.csv(file="data/SYSDIMET_epros.csv", sep=";", dec=",")
+
+sysdimet$SUBJECT_ID <- factor(sysdimet$SUBJECT_ID)
+sysdimet$sukupuoli <- factor(sysdimet$sukupuoli)
+sysdimet$kolestrolilaakitys <- factor(sysdimet$kolestrolilaakitys)
+
+# Define how to iterate through the graph
+sysdimet_predictors <- sysdimet_datadesc[sysdimet_datadesc$Order==100,]    
+sysdimet_targets <- sysdimet_datadesc[sysdimet_datadesc$Order==200,]
+```
+
+```{r}
+# -------------------------------------------------------------------------
+# Soft lower bounds for concentration means (mu_floor) and softplus offset
+#
+# The concentration models use a softplus transformation with an additive
+# floor to ensure strictly positive and numerically stable mean concentrations:
+#
+#   mu = softplus(mu_raw + mu_soft) + mu_floor
+#
+# The vector mu_floor defines response-specific lower bounds on the expected
+# concentration scale. These are not hard constraints, but soft anchors that:
+#   (i) prevent the model from placing mass at implausibly low concentrations,
+#  (ii) stabilize estimation under identity-link Gamma likelihoods, and
+# (iii) improve feasibility and robustness of downstream recommendation
+#       sampling, where baseline concentrations (mu_q0) are treated as fixed.
+#
+# Floors are estimated from observed data using either a low empirical
+# quantile (for sufficiently large samples) or a conservative fallback
+# proportional to the minimum observed value (for small samples). This keeps
+# the floor data-driven while avoiding sensitivity to outliers.
+#
+# The scalar mu_soft controls the smoothness of the softplus transition near
+# the floor. It is set as a small fraction of the smallest mu_floor to ensure
+# a gradual transition while preserving the intended lower bound behavior.
+#
+# NOTE:
+# - mu_floor and mu_soft affect both the fitted concentration model and the
+#   recommendation model via the implied baseline mu_q0.
+# - Adjusting these values effectively shifts the minimum achievable baseline
+#   concentration and therefore influences how much dietary change (Q) is
+#   required to reach clinical target ranges.
+# -------------------------------------------------------------------------
+
+mk_floor <- function(y, use_quantile = FALSE, q = 0.01) {
+  y <- y[is.finite(y)]
+  if (use_quantile && length(y) > 30) {
+    quantile(y, q, names = FALSE)
+  } else {
+    0.5 * min(y)                           # conservative fallback for small N
+  }
+}
+
+mu_floor <- c(
+  fshdl   = mk_floor(sysdimet$fshdl),
+  fsldl   = mk_floor(sysdimet$fsldl),
+  fsins   = mk_floor(sysdimet$fsins),
+  fskol   = mk_floor(sysdimet$fskol),
+  fpgluk  = mk_floor(sysdimet$fpgluk)
+)
+
+# Softplus offset controlling smoothness near the floor
+mu_soft <- 0.1 * min(mu_floor)            # 10% of smallest floor
+
+mu_floor
+mu_soft
+
+```
+
+```{r graph_with_gamma_qr_mv3_full, echo=TRUE, eval=FALSE, message=FALSE, warning=FALSE, cache=TRUE}
+source("mebn/v3/MEBNv3.r")
+
+initial_graph <- mebn.fully_connected_bipartite_graph(sysdimet_datadesc)
+
+no_holdout <- rep(0, nrow(sysdimet))
+
+sysdimet_multivariate <- mebn.bipartite_multivariate(reaction_graph = initial_graph, 
+                                   inputdata = sysdimet,
+                                   targetdata = no_holdout,
+                                   predictor_columns = sysdimet_predictors, 
+                                   assumed_targets = sysdimet_targets, 
+                                   group_column = "SUBJECT_ID",
+                                   local_estimation = mebn.multivariate_sampling,
+                                   mu_floor = c(0.185,0.605,1.350,1.270,2.500),
+                                   mu_soft = 0.0185,
+                                   local_model_cache = 
+                                     "models/sysdimet/BLMM_gamma_qr_mv", 
+                                   stan_model_file = "mebn/v3/BLMM_gamma_single_mv_published.stan",
+                                   normalize_values = TRUE)
+
+write.graph(sysdimet_multivariate, "graphs/sysdimet_gamma_qr_mv.graphml", "graphml")
+```
+
+```{r rmse}
+library(rstan)
+
+target_blmm <- mebn.get_localfit("fshdl_fsldl_fsins_fskol_fpgluk", "models/sysdimet/BLMM_gamma_qr_mv/")
+
+params <- rstan::extract(target_blmm, pars="Y_rep")
+patients <- levels(sysdimet$SUBJECT_ID)
+obs <- nrow(sysdimet)/2
+
+NRMSE <- NULL
+
+for (i in 1:obs)
+{
+  subject_nrmse <- NULL
+
+  for (target in 1:nrow(sysdimet_targets))
+  {
+    rep_response <- params$Y_rep[,target,i]
+    
+    target_name <- sysdimet_targets[target,]$Name
+
+    # true value for observation
+    true_response <- sysdimet[i,][target_name]
+
+    # Expected value of repeated concentration is compared to the true concentration observation
+    
+    conc_NRMSE <- abs(mean(rep_response) - mean(true_response[1,]))/mean(true_response[1,])
+    
+    if (is.null(subject_nrmse)) {
+      subject_nrmse <- conc_NRMSE
+    } 
+    else
+    {
+      subject_nrmse <- cbind(subject_nrmse, conc_NRMSE)
+    }
+  }
+  
+  if (is.null(NRMSE)) {
+    NRMSE <- subject_nrmse
+  } 
+  else
+  {
+    NRMSE <- rbind(NRMSE, subject_nrmse)
+  }
+  
+}
+
+colnames(NRMSE) <- sysdimet_targets$Name
+NRMSE_means <- colMeans(NRMSE)
+NRMSE_means
+
+```
+
+
+```{r sysdimet_gamma_mv_cross_2levels_ppc, echo=FALSE, message=FALSE, warning=FALSE, eval=TRUE, cache=TRUE, fig.cap="Posterior predictive check of the model where the concentrations and their parameters are stacked into one univariate model for estimating cross-model correlations."}
+
+p <- mebn.multivariate_dens_overlays("models/sysdimet/BLMM_gamma_qr_mv", sysdimet_targets, sysdimet) 
+ggsave("figures/sysdimet_ppc_gamma_qr_mv.pdf", plot = p, width = 4, height = 4)
+p
+```
+
+
+```{r extract_personal_generative_models, eval=FALSE, echo=FALSE}
+source("mebn/v3/MEBNv3.r")
+
+# Extract generative models for patients with data from personal grouping
+
+# - latent parameters from this model
+latent_parameter_modeldir <- "models/sysdimet/BLMM_gamma_qr_mv"
+
+# - use these predictors and targets
+target_variables <- sysdimet_targets
+
+# - output personal generative models (graphml + rv samples) in this dir
+graph_dir <- "graphs/sysdimet/gamma_qr_mv/"
+
+patients <- levels(sysdimet$SUBJECT_ID)
+
+#for (person_id in 62:length(patients)) {
+for (person_id in 1:length(patients)) {
+  
+  # - initial graph structure
+  initial_graph <- mebn.fully_connected_bipartite_graph(sysdimet_datadesc)
+  
+  # - pick the estimated latent variables for all the persons
+  local_distributions <- target_variables
+  local_distributions$modelcache <- latent_parameter_modeldir
+  
+  # - get personal data, normalized and original
+  
+  # - statistics for the nutrition levels are calculated from normalized data (as it was in the likelihood estimation)
+  predictors <- nrow(sysdimet_predictors)
+  normalized_input <- sapply(1:predictors, mebn.scale_gaussians, data = sysdimet, datadesc = sysdimet_predictors, log_transform_ln = FALSE)
+  normalized_input_df <- as.data.frame(normalized_input)
+  
+  # - pick rows for the selected person
+  subject_code <- levels(sysdimet$SUBJECT_ID)[person_id]
+  personal_data_df <- cbind(sysdimet$SUBJECT_ID, normalized_input_df)
+  personal_data_df <- personal_data_df[personal_data_df$`sysdimet$SUBJECT_ID` == subject_code,]
+  personal_data <- as.matrix(subset(personal_data_df, select = -c(`sysdimet$SUBJECT_ID`)))
+
+  # - store also these original stats in graph
+  personal_data_org <- subset(sysdimet[sysdimet$SUBJECT_ID == subject_code,], select = as.vector(sysdimet_predictors$Name))
+  personal_concentrations_org <- subset(sysdimet[sysdimet$SUBJECT_ID == subject_code,], select = as.vector(sysdimet_targets$Name))
+  
+  personal_model_dir <- paste0(graph_dir, person_id)
+  
+  # Generate a personal graph in directory
+  
+  # one-level, univariate models
+  #personal_graph <- mebn.extract_personal_graph(person_id, initial_graph, personal_model_dir, assumedpredictors, target_variables, latent_parameter_modeldir, personal_data, personal_data_org)
+
+  # one-level model
+  personal_graph <- mebn.extract_personal_graph_from_mv(person_id, initial_graph, personal_model_dir, sysdimet_predictors, sysdimet_targets, latent_parameter_modeldir, personal_data, personal_data_org, personal_concentrations_org, datadesc)
+
+  # two-level model
+  #personal_graph <- mebn.extract_multilevel_graph(person_id, group_id, initial_graph, personal_model_dir, assumedpredictors, assumedtargets, latent_parameter_modeldir, personal_data, personal_data_org, personal_concentrations_org, datadesc)
+  
+}
+
+```
+
+
+```{r check_failed_concs}
+library(igraph)
+
+check_failed_concs <- function(graph_person_id, personal_info, recommeded_concentrations) {
+  
+  fshdl_min <- recommeded_concentrations$lower_limits[1]
+  fsldl_min <- recommeded_concentrations$lower_limits[2]
+  fsins_min <- recommeded_concentrations$lower_limits[3]
+  fskol_min <- recommeded_concentrations$lower_limits[4]
+  fpgluk_min <- recommeded_concentrations$lower_limits[5]
+  fshdl_max <- recommeded_concentrations$upper_limits[1]
+  fsldl_max <- recommeded_concentrations$upper_limits[2]
+  fsins_max <- recommeded_concentrations$upper_limits[3]
+  fskol_max <- recommeded_concentrations$upper_limits[4]
+  fpgluk_max <- recommeded_concentrations$upper_limits[5]  
+  
+  graph_dir <- paste0("graphs/sysdimet/gamma_qr_mv/",graph_person_id)
+  personal_graph <- read.graph(paste0(graph_dir, "/personal_graph.graphml"), "graphml")
+  
+  current_fshdl <- V(personal_graph)["fshdl"]$value_mean
+  current_fsldl <- V(personal_graph)["fsldl"]$value_mean
+  current_fsins <- V(personal_graph)["fsins"]$value_mean
+  current_fskol <- V(personal_graph)["fskol"]$value_mean
+  current_fpgluk <- V(personal_graph)["fpgluk"]$value_mean
+  
+  is_failing <- current_fshdl < fshdl_min | current_fshdl > fshdl_max |
+    current_fsldl < fsldl_min | current_fsldl > fsldl_max |
+    current_fsins < fsins_min | current_fsins > fsins_max |
+    current_fskol < fskol_min | current_fskol > fskol_max |
+    current_fpgluk < fpgluk_min | current_fpgluk > fpgluk_max 
+  
+  return(is_failing)
+}
+
+kontrolli <- unique(sysdimet[sysdimet$ryhma=='kontrolli',]$SUBJECT_ID)
+
+```
+
+```{r recommendation_with_custom_utility, eval=FALSE,echo=FALSE, message=FALSE}
+
+source("mebn/v3/MEBNv3.r")
+library(igraph) 
+library(dplyr)
+library(ggplot2)
+library(gridExtra)
+  
+# Query parameters
+simulation <- "X50_B50_A50_I50"
+#simulation <- "_lowEPA"
+
+# - data parameters
+graph_dir <- "graphs/sysdimet/gamma_qr_mv/"
+
+datadesc <- sysdimet_datadesc
+
+assumedpredictors <- sysdimet_predictors
+assumedtargets <- sysdimet_targets
+
+# sampling times
+timing.df <- data.frame()
+
+# Calculate statistics for normalizing the data
+
+org_stats <- data.frame(name = subset(assumedpredictors$Name, assumedpredictors$Distribution == "Gaussian"))
+org_stats$mean <- sapply(org_stats$name, function(x) mean(sysdimet[[x]]))
+org_stats$sd <- sapply(org_stats$name, function(x) sd(sysdimet[[x]]))
+
+queried_nodes <- as.vector(datadesc[datadesc$Condition >= 100,]$Name)
+
+# intake bounds and RI are normalized
+lowerbounds <- sapply(queried_nodes, function(x) (as.numeric(datadesc[datadesc$Name==x,]$Lowerbound) - org_stats[org_stats$name == x,]$mean) / org_stats[org_stats$name == x,]$sd)
+upperbounds <- sapply(queried_nodes, function(x) (as.numeric(datadesc[datadesc$Name==x,]$Upperbound) - org_stats[org_stats$name == x,]$mean) / org_stats[org_stats$name == x,]$sd)
+
+# generally recommended intake (RI)
+RI <- sapply(queried_nodes, function(x) (as.numeric(datadesc[datadesc$Name==x,]$Recommendation) - org_stats[org_stats$name == x,]$mean) / org_stats[org_stats$name == x,]$sd)
+
+# use middle of the lower and upperbounds as recommended level, if it has not been set
+boundmids <- (lowerbounds + upperbounds)/2
+RI[is.na(RI)] <- sapply(names(RI[is.na(RI)]), function(x) boundmids[[x]])
+
+# - collect personal statistics in this data frame
+patient_summary <- data.frame(matrix(ncol = 3 + length(queried_nodes) * 3 + nrow(assumedtargets) * 3, nrow = 0), row.names = NULL)
+
+colnames(patient_summary) <- c("person_id", "subject_code", "accepted", paste0(queried_nodes), paste0(queried_nodes, "_lCI"), paste0(queried_nodes, "_uCI"), assumedtargets$Name, paste0(assumedtargets$Name, "_lCI"), paste0(assumedtargets$Name, "_uCI"))
+
+kontrolli <- unique(sysdimet[sysdimet$ryhma=='kontrolli',]$SUBJECT_ID)
+
+# Selected cases
+selected <- c(11,14,15,26,28)
+
+#for (person_id in 1:length(kontrolli)) {
+for (person_id in selected) {
+
+  subject_code <- kontrolli[person_id]
+
+  # Normal ranges of concentration are personalized
+  personal_info <- head(sysdimet[sysdimet$SUBJECT_ID == subject_code,],1)
+  recommeded_concentrations <- mebn.get_personal_sysdimet_guidelines(personal_info)
+  
+  # this person_id of kontrolli is different from the whole sysdimet
+  graph_person_id <- match(subject_code, levels(sysdimet$SUBJECT_ID))
+
+  if (check_failed_concs(graph_person_id, personal_info, recommeded_concentrations) == TRUE) { 
+  
+      print(paste0("Simulating person_id ", person_id))
+      print(paste0("Simulating graph_person_id ", graph_person_id))
+      print(paste0("Simulating subject_code ", subject_code))
+    
+      personal_model_dir <- paste0(graph_dir,graph_person_id)
+      personal_graph <- read.graph(paste0(personal_model_dir, "/personal_graph.graphml"), "graphml")
+      
+      # Sample diet proposals and matching concentration predictions
+      
+      l1 <- 8
+      l3 <- 10
+      l5 <- 1
+  
+      if (graph_person_id == 5)
+      {
+        l1 <- 4 
+      }
+      
+      # - more loose preference for special cases
+      if (graph_person_id == 127 || graph_person_id == 1 || graph_person_id == 105 || graph_person_id == 40 || graph_person_id == 12 || graph_person_id == 121 || graph_person_id == 5)
+      {
+         l3 <- 3
+         l5 <- 1
+      }
+      
+      intake_model <- mebn.Query(reaction_graph = personal_graph,
+                               graph_dir = personal_model_dir,
+                               queried_nodes = queried_nodes,
+                               query = recommeded_concentrations,
+                               proposal_lowerlimits = lowerbounds,
+                               proposal_upperlimits = upperbounds,
+                               general_RI = RI,
+                               stan_model_file = "diet/recommendation_model.stan",
+                               conc_lower_limits = as.vector(recommeded_concentrations$lower_limits),
+                               conc_upper_limits = as.vector(recommeded_concentrations$upper_limits),
+                               beta_point_est = "mean",
+                               param_point_est = "mean",
+                               X_point_est = "mean",
+                               posterior_samples = 500,
+                               repeat_only = 0,
+                               verbose = 1,
+                               l1 = l1,     # limit_steepness: Steepness parameter for individual soft bounds
+                               l2 = 40,     # limit_requirement: Requirement for meeting all bounds
+                               l3 = l3,     # preference_strength: Weighting for preference in the model
+                               l4 = 20,     # transition_steepness: Steepness for the transition between model components
+                               l5 = l5,     # penalty_rate: Rate at which preference errors are penalized
+                               l6 = 2,      # general_recommendation_prior: Weight for general recommendation in proposal distributions
+                               mu_floor = c(0.185,0.605,1.350,1.270,2.500),   # floors to keep concentrations positive (calculated earlier)
+                               mu_soft = 0.0185, # steepness of softmax
+                               pgm_chains = 4, # number of MCMC chains used to calculate personal graphical models
+                               pgm_samples = 2800 # number samples per chain used to calculate personal graphical models
+                               )
+      
+      # Extract all the samples and correlate concentrations and intake with proposal IDs
+      result <- rstan::extract(intake_model)
+      
+      # Add inference details
+      intake_proposals.df <- data.frame(proposal=1:dim(result$Y_mu)[1])
+      intake_proposals.df$lp <- result$lp__
+      intake_proposals.df$preference <- result$preference_lpdf
+      intake_proposals.df$within_limits_lpdf <- result$within_limits_lpdf
+      intake_proposals.df$limitsum <- result$softlimit_sum
+      intake_proposals.df$in_range <- result$in_range
+      
+      # Data frame to store contributions
+      contributions.df <- data.frame()
+      
+      # Add expected values of concentrations
+      for (node_index in 1:nrow(assumedtargets)) {
+        node_name <- assumedtargets[node_index,]$Name
+        conc_mu_distribution <- result$Y_mu[,node_index]
+        intake_proposals.df <- cbind(intake_proposals.df, conc_mu_distribution)
+
+        # Extract and store contributions of nutrients on concentrations
+        temp.df <- data.frame(queried_nodes)
+        temp.df$concentration <- node_name
+
+	      # We only show the expected values of contributions but whole distribution is available
+        temp.df$contributions <- colMeans(result$Q_contributions[,node_index,])
+
+	      # Baseline of fixed effects is included so that accumulated contributions result the final concentration 
+        temp.df <- rbind(temp.df, c("base", node_name, head(result$Y_mu_Q0[,node_index],1)))
+        contributions.df <- rbind(contributions.df, temp.df)
+      }
+      
+      # Save contributions data
+      saveRDS(contributions.df, paste0("patient_summary/sysdimet/gamma_qr_mv/simulation", simulation, "/details/contributions_", graph_person_id, ".rds"))
+      
+      # Add related intake proposals
+      for (node_index in 1:length(queried_nodes)) {
+        node_name <- queried_nodes[[node_index]]
+        Q_proposal <- result$Q[,node_index] * org_stats[org_stats$name == node_name,]$sd + org_stats[org_stats$name == node_name,]$mean
+        intake_proposals.df <- cbind(intake_proposals.df, Q_proposal)
+      }
+      
+      colnames(intake_proposals.df) <- c("proposal", "lp", "preference", "within_limits_lpdf", "limitsum", "in_range", assumedtargets$Name, queried_nodes)
+      
+      saveRDS(intake_proposals.df %>% as.data.frame(), paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/details/accepted_intake_",graph_person_id,".rds"))
+      
+      # Filter recommendation distributions
+      recommendation_intake.df <- intake_proposals.df %>%
+        filter(limitsum >= 2 * nrow(assumedtargets) - 0.5) %>%
+        as.data.frame()
+    
+      saveRDS(recommendation_intake.df %>% as.data.frame(), paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/details/recommendation_intake_",graph_person_id,".rds"))
+          
+      print(paste0("Number of recommendation sample size ", nrow(recommendation_intake.df)))
+      
+      if (nrow(recommendation_intake.df) > 0)
+      {
+          RI_mean <- colMeans(recommendation_intake.df[queried_nodes])
+          RI_quantiles <- lapply(recommendation_intake.df[queried_nodes], quantile, probs = c(0.025,0.975))
+          RI_lower_quantiles <- as.vector(unlist(RI_quantiles)[seq(1, length(queried_nodes)*2, by = 2)])
+          RI_upper_quantiles <- as.vector(unlist(RI_quantiles)[seq(2, length(queried_nodes)*2, by = 2)])
+          
+          personal_intake <- c(graph_person_id,
+                               as.character(subject_code),
+                               1,
+                               RI_mean,
+                               RI_lower_quantiles,
+                               RI_upper_quantiles,
+                               mean(recommendation_intake.df$fshdl),
+                               mean(recommendation_intake.df$fsldl),
+                               mean(recommendation_intake.df$fsins),
+                               mean(recommendation_intake.df$fskol),
+                               mean(recommendation_intake.df$fpgluk),
+                               apply(result$Y_limit[,seq(1, nrow(assumedtargets))], MARGIN=c(2), max),
+                               apply(result$Y_limit[,2*seq(1, nrow(assumedtargets))], MARGIN=c(2), max)
+                               )
+      } 
+      else
+      {
+         personal_intake <- c(graph_person_id,
+                              as.character(subject_code),
+                              0,
+                              rep(0,length(queried_nodes) * 3),
+                              mean(intake_proposals.df$fshdl),
+                              mean(intake_proposals.df$fsldl),
+                              mean(intake_proposals.df$fsins),
+                              mean(intake_proposals.df$fskol),
+                              mean(intake_proposals.df$fpgluk),
+                              apply(result$Y_limit[,seq(1, nrow(assumedtargets))], MARGIN=c(2), max),
+                              apply(result$Y_limit[,2*seq(1, nrow(assumedtargets))], MARGIN=c(2), max)
+                              )
+      }
+    
+      patient_summary <- rbind(patient_summary, personal_intake)
+      
+      # store total sampling time per person for reporting
+      totaltime_chain_avg <- colMeans(rstan::get_elapsed_time(intake_model))[1] + colMeans(rstan::get_elapsed_time(intake_model))[2]
+      timing.df <- rbind(timing.df, c(person_id, totaltime_chain_avg))
+    }
+}
+
+colnames(patient_summary) <- c("person_id", "subject_code", "accepted", paste0(queried_nodes), paste0(queried_nodes, "_lCI"), paste0(queried_nodes, "_uCI"), assumedtargets$Name, paste0(assumedtargets$Name, "_lowerbound"), paste0(assumedtargets$Name, "_upperbound"))
+
+saveRDS(patient_summary, paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary.rds"))
+
+# As a result, we have proposal distributions of nutrients. Next, we predict concentrations that are produced by expected values of those proposal distributions.
+
+```
+
+
+```{r current_levels_and_effect_summary}
+# Add current levels of intake and concentrations to the data frame
+library(stringr)
+library(igraph)
+library(dplyr)
+
+datadesc <- sysdimet_datadesc
+queried_nodes <- as.vector(datadesc[datadesc$Condition >= 100,]$Name)
+
+simulation <- "X50_B50_A50_I50"
+
+# - current levels are joined with this summary
+recommendation_with_concpreds.df <- readRDS(paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary.rds"))
+
+current_diet.df <- data.frame(matrix(ncol = 1 + length(queried_nodes) + nrow(sysdimet_targets), nrow = 0), row.names = NULL)
+
+personal_effects <- data.frame()
+
+for (subject_code in recommendation_with_concpreds.df$subject_code) {
+  
+  effects <- vector()
+  effect_names <- vector()
+
+  graph_person_id <- match(subject_code, levels(sysdimet$SUBJECT_ID))
+
+  graph_dir <- paste0("graphs/sysdimet/gamma_qr_mv/",graph_person_id)
+  print(graph_dir)
+  
+  personal_graph <- read.graph(paste0(graph_dir, "/personal_graph.graphml"), "graphml")
+  nodes <- V(personal_graph)
+
+  # Current intake levels
+  
+  current_intake <- c()
+  intake_nodes <- V(personal_graph)[queried_nodes]
+  
+  for (i in 1:length(queried_nodes))
+  {
+    current_dist <- intake_nodes[i]$distribution
+    
+    current_intake_level <- 0
+    if (startsWith(current_dist, "N"))
+    {
+        # get current intake from mean of intake normal distribution
+        current_intake_level <- as.numeric(str_extract(current_dist, "(?<=N\\().+(?=,)")) # N(*,
+    }
+  
+    current_intake <- c(current_intake, current_intake_level)
+    
+    # collect personal effects statistics
+    for (t in sysdimet_targets$Name)
+    {
+      effect_name <- paste0(queried_nodes[i],"_",t)
+        
+      effects <-  c(graph_person_id,
+                    effect_name,
+                    nodes[paste0("personal_", effect_name)]$value,
+                    nodes[paste0("personal_", effect_name)]$value_lCI,
+                    nodes[paste0("personal_", effect_name)]$value_uCI)
+        
+      personal_effects <- rbind(personal_effects, effects)
+    }
+  }
+  
+  # Current concentration levels
+
+  current_concs <- c()
+  conc_nodes <- V(personal_graph)[sysdimet_targets$Name]
+  
+  for (i in 1:length(conc_nodes))
+  {
+    current_conc_level <- conc_nodes[i]$value_mean
+    current_concs <- c(current_concs, current_conc_level)
+  }
+  
+  current_diet.df <- rbind(current_diet.df, c(as.character(graph_person_id), current_intake, current_concs))
+}
+
+colnames(personal_effects) <- c("graph_person_id", "effect", "value", "value_lCI", "value_uCI")
+
+colnames(current_diet.df) <- c("person_id", paste0("current_", queried_nodes), paste0("current_", sysdimet_targets$Name))
+
+# Join recommendations with current situation
+
+recommendation_with_concpreds.df$person_id <- as.integer(recommendation_with_concpreds.df$person_id)
+#recommendation_with_concpreds.df$subject_code <- gsub("S", "", recommendation_with_concpreds.df$subject_code)
+
+current_diet.df <- as.data.frame(sapply(current_diet.df, as.numeric))
+current_diet.df$person_id <- as.integer(current_diet.df$person_id)
+
+recommendation_with_concpreds_and_current.df <- recommendation_with_concpreds.df %>% inner_join(current_diet.df, by="person_id")
+
+# - Remove S from subject code
+recommendation_with_concpreds_and_current.df$subject_code <- gsub("S","",recommendation_with_concpreds_and_current.df$subject_code)
+
+# Convert all columns as numerics
+recommendation_with_concpreds_and_current.df <- as.data.frame(sapply(recommendation_with_concpreds_and_current.df, as.numeric))
+
+saveRDS(recommendation_with_concpreds_and_current.df, paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary_with_concpreds_and_current.rds"))
+
+```
+
+```{r}
+effect_summary <- personal_effects %>% 
+  group_by(effect) %>%
+  dplyr::summarise(
+                effect_avg = mean(as.numeric(value)),
+                effect_sd = sd(as.numeric(value)),                 
+                min_personal = min(as.numeric(value)),
+                min_personal_lCI = as.numeric(value_lCI[which.min(as.numeric(value))]),
+                min_personal_uCI = as.numeric(value_uCI[which.min(as.numeric(value))]),
+                max_personal = max(as.numeric(value)),
+                max_personal_lCI = as.numeric(value_lCI[which.max(as.numeric(value))]),
+                max_personal_uCI = as.numeric(value_uCI[which.max(as.numeric(value))])
+  ) %>%
+  arrange(desc(abs(effect_avg)))
+
+```
+
+
+```{r}
+library(kableExtra) # for HTML and Latex tables
+
+# personal_effects is gathered in the previous block
+
+effect_summary <- personal_effects %>% 
+  group_by(effect) %>%
+  dplyr::summarise(
+                effect_avg = mean(as.numeric(value)),
+                effect_sd = sd(as.numeric(value)),                 
+                min_personal = min(as.numeric(value)),
+                min_personal_lCI = as.numeric(value_lCI[which.min(as.numeric(value))]),
+                min_personal_uCI = as.numeric(value_uCI[which.min(as.numeric(value))]),
+                max_personal = max(as.numeric(value)),
+                max_personal_lCI = as.numeric(value_lCI[which.max(as.numeric(value))]),
+                max_personal_uCI = as.numeric(value_uCI[which.max(as.numeric(value))]),
+                total_personal = abs(min_personal) + abs(max_personal)
+  ) %>%
+  arrange(desc(total_personal)) %>% top_n(100)
+
+effect_summary_table.df <- data.frame(effect <- effect_summary$effect, row.names = NULL)
+
+effect_summary_table.df$effect_avg <- linebreak(paste0(format(round(effect_summary$effect_avg,2), nsmall=2)))
+effect_summary_table.df$effect_sd <- linebreak(paste0(format(round(effect_summary$effect_sd,2), nsmall=2)))
+
+effect_summary_table.df$min_personal <- linebreak(paste0(format(round(effect_summary$min_personal,2), nsmall=2),"\n$\\left[",format(round(effect_summary$min_personal_lCI,2), nsmall=2),"; ",format(round(effect_summary$min_personal_uCI,2), nsmall=2),"\\right]$"), align = "c")
+
+effect_summary_table.df$max_personal <- linebreak(paste0(format(round(effect_summary$max_personal,2), nsmall=2),"\n$\\left[",format(round(effect_summary$max_personal_lCI,2), nsmall=2),"; ",format(round(effect_summary$max_personal_uCI,2), nsmall=2),"\\right]$"), align = "c")
+
+colnames(effect_summary_table.df) <- c("effect", "effect_avg", "effect_sd", "min_personal", "max_personal")
+
+# lookup dataframe for pretty effect names
+all_effects <- expand.grid(predictor = sysdimet_predictors$Name, target = sysdimet_targets$Name)
+all_descs <- expand.grid(predictor = sysdimet_predictors$ShortDescription, target = sysdimet_targets$ShortDescription)
+effect_desc.df <- data.frame(effect <- paste0(all_effects$predictor,"_",all_effects$target), row.names = NULL)
+effect_desc.df$desc <- paste0(effect <- paste0(all_descs$predictor," -> ",all_descs$target))
+effect_desc.df$nutrient <- all_descs$predictor
+effect_desc.df$concentration <- all_descs$target
+colnames(effect_desc.df) <- c("effect", "effect_description", "nutrient", "concentration")
+
+effect_summary_table.df <- effect_summary_table.df %>% left_join(effect_desc.df, by = "effect")
+
+kable(effect_summary_table.df[c(6,2:5)], "html", escape = F, booktabs = T, row.names = FALSE, digits = 2,align="lccccccccccc",
+  col.names = c("Effect", "Avg. effect", "Effect sd.", "Min. personal effect", "Max personal effect")) %>%
+  column_spec(1, width = "7em") %>%
+  kable_styling(latex_options="scale_down") %>%  
+  kable_styling(latex_options = c("basic", "condensed"), full_width = TRUE) #%>%
+  #row_spec(0,bold=TRUE) %>% save_kable(file = "tables/sysdimet_effects_all.pdf", keep_tex = TRUE)
+
+#effect_summary_table.df[effect_summary_table.df$nutrient == "Sucrose",]
+
+#effect_summary_table.df[effect_summary_table.df$nutrient == "EPS-fatty acid",][c("effect_description", "min_personal", "max_personal")]
+
+```
+
+```{r}
+# Function to remove nearly identical points
+library(dplyr)
+
+# Function to remove overlapping points with proportional tolerance
+remove_overlapping_points <- function(data, x_col, y_col, tolerance_ratio = 0.01,
+                                      pref_col = "preference") {
+  # Ensure x_col, y_col are interpreted as column names
+  x_col <- rlang::ensym(x_col)
+  y_col <- rlang::ensym(y_col)
+  pref_col <- rlang::ensym(pref_col)
+  
+  # Calculate tolerances based on the range of x and y
+  x_range <- diff(range(data[[rlang::as_string(x_col)]]))
+  y_range <- diff(range(data[[rlang::as_string(y_col)]]))
+  
+  tolerance_x <- x_range * tolerance_ratio
+  tolerance_y <- y_range * tolerance_ratio
+  
+  data %>%
+    mutate(
+      x_rounded = round(!!x_col / tolerance_x),
+      y_rounded = round(!!y_col / tolerance_y)
+    ) %>%
+    group_by(x_rounded, y_rounded) %>%
+    arrange(desc(!!pref_col), .by_group = TRUE) %>%  # reorder by preference (best first)
+    slice(1) %>%                                      # keep the most preferred
+    ungroup() %>%
+    select(-x_rounded, -y_rounded)
+}
+
+```
+
+
+#sysdimet_lp_plots
+```{r sysdimet_lp_plots-function}
+
+sysdimet_lp_plots <- function(subject_code_vector, plot_path) {
+  
+  library(ggplot2)
+  library(gridExtra)
+  
+  persons <- length(subject_code_vector)
+  
+  concinfo.df <- readRDS(paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary_with_concpreds_and_current.rds"))
+  
+  simulation <- "X50_B50_A50_I50"
+  conc_plots <- vector('list', persons)
+  
+  fshdl_scale_min <- min(0.8, concinfo.df$current_fshdl[1:persons])-0.1
+  fshdl_scale_max <- max(2.7, concinfo.df$current_fshdl[1:persons])+0.1
+  fsldl_scale_min <- min(1.2, concinfo.df$current_fsldl[1:persons])-0.1
+  fsldl_scale_max <- max(5.3, concinfo.df$current_fsldl[1:persons])+0.1
+  fsins_scale_min <- min(2.6, concinfo.df$current_fsins[1:persons])-0.1
+  fsins_scale_max <- max(25.0, concinfo.df$current_fsins[1:persons])+0.1
+  fskol_scale_min <- min(2.9, concinfo.df$current_fskol[1:persons])-0.1
+  fskol_scale_max <- max(7.8, concinfo.df$current_fskol[1:persons])+0.1
+  fpgluk_scale_min <- min(4.0, concinfo.df$current_fpgluk[1:persons])-0.1
+  fpgluk_scale_max <- max(6.0, concinfo.df$current_fpgluk[1:persons])+0.1
+  
+  point_size <- 0.8
+  
+  #normal_palette <- c("#00337C", "#AADDFF", "#DDFFFF", "#03C988")
+  #failed_palette <- c("#00337C", "#DDDDDD", "#FFDDDD", "#FF6961")
+
+  normal_palette <- "#00BFFF"
+  failed_palette <- "#FFAADD"
+  mid_color <- "#FFFFFF"
+  low_color <- "#F44336"
+
+  gradient_colors <- colorspace::heat_hcl(5)
+  plot_index <- 1
+  
+  subsampling_tolerance <- 0.05
+  
+  for (subject_code in subject_code_vector[1:(persons-1)]) {
+    
+      person_id <- concinfo.df[concinfo.df$subject_code == subject_code,]$person_id
+      
+      #print(subject_code)
+      
+      rec_file <- paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/details/accepted_intake_",person_id,".rds")
+      
+      if (file.exists(rec_file)) {
+        
+        accepted_intake.df <- readRDS(rec_file)
+    
+        # Get personal normal ranges
+        subject_id <- sprintf("S%02d", subject_code)
+        personal_info <- sysdimet[sysdimet$SUBJECT_ID == subject_id & sysdimet$WEEK == 0,]
+        
+        recommeded_concentrations <- mebn.get_personal_sysdimet_guidelines(personal_info)
+        
+        fshdl_recommendations <- c(recommeded_concentrations$lower_limits[1], recommeded_concentrations$upper_limits[1])
+        fsldl_recommendations <- c(recommeded_concentrations$lower_limits[2], recommeded_concentrations$upper_limits[2])
+        fsins_recommendations <- c(recommeded_concentrations$lower_limits[3], recommeded_concentrations$upper_limits[3])
+        fskol_recommendations <- c(recommeded_concentrations$lower_limits[4], recommeded_concentrations$upper_limits[4])
+        fpgluk_recommendations <- c(recommeded_concentrations$lower_limits[5], recommeded_concentrations$upper_limits[5])
+        
+        # Get current personal info and predictions
+      
+        curr_fshdl <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fshdl
+        curr_fsldl <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fsldl
+        curr_fsins <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fsins
+        curr_fskol <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fskol
+        curr_fpgluk <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fpgluk
+    
+        pred_fshdl <- concinfo.df[concinfo.df$subject_code == subject_code,]$fshdl
+        pred_fsldl <- concinfo.df[concinfo.df$subject_code == subject_code,]$fsldl
+        pred_fsins <- concinfo.df[concinfo.df$subject_code == subject_code,]$fsins
+        pred_fskol <- concinfo.df[concinfo.df$subject_code == subject_code,]$fskol
+        pred_fpgluk <- concinfo.df[concinfo.df$subject_code == subject_code,]$fpgluk
+        
+        lp_midpoint <- mean(accepted_intake.df$lp)
+        
+        subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fshdl, lp, subsampling_tolerance)
+        
+        conc_plot1 <- ggplot(subsampled_intake.df) +
+          geom_point(aes(y=lp, x=fshdl, color=preference), size = point_size, show.legend = FALSE) +
+          #geom_vline(xintercept = fshdl_recommendations, linetype="solid", color = "black", linewidth=0.2) +
+          geom_vline(xintercept = pred_fshdl, linetype="solid", color = "black", linewidth=0.3) +
+          geom_vline(xintercept = curr_fshdl, linetype="dashed", color = "black", linewidth=0.3) +
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fshdl_recommendations[1], alpha = .2) + 
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=fshdl_recommendations[2], xmax=Inf, alpha = .2) + 
+          scale_x_continuous(limits=c(fshdl_scale_min, fshdl_scale_max), breaks=fshdl_recommendations) +
+          #scale_colour_gradient2(low=low_color, high=if (fshdl_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+          scale_color_gradientn(colours = gradient_colors) +
+          theme_bw() +
+          theme(panel.grid.minor = element_blank()) +
+          #theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank()) +
+          #theme(axis.text.y = element_blank(), axis.ticks.y = element_blank()) +
+          #labs(x = element_blank(), y = subject_code) +
+          labs(x = element_blank(), y = paste0(subject_code, " ", "\nlog-prob."))
+
+        subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fsldl, lp, subsampling_tolerance)
+  
+        conc_plot2 <- ggplot(subsampled_intake.df) +
+          geom_point(aes(y=lp, x=fsldl, color=preference), size = point_size, show.legend = FALSE) +
+          #geom_vline(xintercept = fsldl_recommendations, linetype="solid", color = "black", linewidth=0.2) +
+          geom_vline(xintercept = pred_fsldl, linetype="solid", color = "black", linewidth=0.3) +
+          geom_vline(xintercept = curr_fsldl, linetype="dashed", color = "black", linewidth=0.3) +
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fsldl_recommendations[1], alpha = .2) + 
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=fsldl_recommendations[2], xmax=Inf, alpha = .2) + 
+          scale_x_continuous(limits=c(fsldl_scale_min, fsldl_scale_max), breaks=fsldl_recommendations) +
+          #scale_colour_gradient2(low=low_color,mid=mid_color, high=if (fsldl_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+          scale_color_gradientn(colours = gradient_colors) +
+          theme_bw() +
+          theme(panel.grid.minor = element_blank()) +
+          theme(axis.text.y = element_blank()) +
+          labs(x = element_blank(), y = element_blank())
+
+        subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fsins, lp, subsampling_tolerance)
+    
+        conc_plot3 <- ggplot(subsampled_intake.df) +
+          geom_point(aes(y=lp, x=fsins, color=preference), size = point_size, show.legend = FALSE) +
+          #geom_vline(xintercept = fsins_recommendations, linetype="solid", color = "black", linewidth=0.4) +
+          geom_vline(xintercept = pred_fsins, linetype="solid", color = "black", linewidth=0.3) +
+          geom_vline(xintercept = curr_fsins, linetype="dashed", color = "black", linewidth=0.3) +
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fsins_recommendations[1], alpha = .2) + 
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=fsins_recommendations[2], xmax=Inf, alpha = .2) + 
+          scale_x_continuous(limits=c(fsins_scale_min, fsins_scale_max), breaks=fsins_recommendations) +
+          #scale_colour_gradient2(low=low_color, high=if (fsins_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+          #scale_color_gradientn(colours = colorspace::diverge_hcl(7)) +
+          scale_color_gradientn(colours = gradient_colors) +
+          theme_bw() +
+          theme(panel.grid.minor = element_blank()) +
+          theme(axis.text.y = element_blank()) +
+          labs(x = element_blank(), y = element_blank())
+
+        subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fskol, lp, subsampling_tolerance)
+    
+        conc_plot4 <- ggplot(subsampled_intake.df) +
+          geom_point(aes(y=lp, x=fskol, color=preference), size = point_size, show.legend = FALSE) +
+          #geom_vline(xintercept = fskol_recommendations, linetype="solid", color = "black", linewidth=0.4) +
+          geom_vline(xintercept = pred_fskol, linetype="solid", color = "black", linewidth=0.3) +
+          geom_vline(xintercept = curr_fskol, linetype="dashed", color = "black", linewidth=0.3) +
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fskol_recommendations[1], alpha = .2) + 
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=fskol_recommendations[2], xmax=Inf, alpha = .2) + 
+          scale_x_continuous(limits=c(fskol_scale_min, fskol_scale_max), breaks=fskol_recommendations) +
+          #scale_colour_gradient2(low=low_color, high=if (fskol_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+          scale_color_gradientn(colours = gradient_colors) +
+          theme_bw() +
+          theme(panel.grid.minor = element_blank()) +
+          theme(axis.text.y = element_blank()) +
+          labs(x = element_blank(), y = element_blank())
+
+        subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fpgluk, lp, subsampling_tolerance)
+    
+        conc_plot5 <- ggplot(subsampled_intake.df) +
+          geom_point(aes(y=lp, x=fpgluk, color=preference), size = point_size, show.legend = FALSE) +
+          #geom_vline(xintercept = fpgluk_recommendations, linetype="solid", color = "black", linewidth=0.4) +
+          geom_vline(xintercept = pred_fpgluk, linetype="solid", color = "black", linewidth=0.3) +
+          geom_vline(xintercept = curr_fpgluk, linetype="dashed", color = "black", linewidth=0.3) +
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fpgluk_recommendations[1], alpha = .2) + 
+          annotate("rect",ymin=-Inf, ymax=Inf, xmin=fpgluk_recommendations[2], xmax=Inf, alpha = .2) + 
+          scale_x_continuous(limits=c(fpgluk_scale_min, fpgluk_scale_max), breaks=fpgluk_recommendations) +
+          #scale_colour_gradient2(low=low_color, high=if (fpgluk_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+          scale_color_gradientn(colours = gradient_colors) +
+          theme_bw() +
+          theme(panel.grid.minor = element_blank()) +
+          theme(axis.text.y = element_blank()) +
+          labs(x = element_blank(), y = element_blank())
+        
+        conc_plot <- grid.arrange(conc_plot1, conc_plot2, conc_plot3, conc_plot4, conc_plot5, ncol=5, padding=0, widths=c(1.4,1,1,1,1))
+        
+        conc_plots[[plot_index]] <- conc_plot
+        plot_index <- plot_index + 1
+
+        subject_code <- subject_code_vector[[persons]]
+        person_id <- concinfo.df[concinfo.df$subject_code == subject_code,]$person_id
+    }
+    
+    rec_file <- paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/details/accepted_intake_",person_id,".rds")
+      
+    if (file.exists(rec_file)) {
+
+      accepted_intake.df <- readRDS(rec_file)
+      
+      # Get personal normal ranges
+      subject_id <- sprintf("S%02d", subject_code)
+      
+      personal_info <- sysdimet[sysdimet$SUBJECT_ID == subject_id & sysdimet$WEEK == 0,]
+      recommeded_concentrations <- mebn.get_personal_sysdimet_guidelines(personal_info)
+      
+      fshdl_recommendations <- c(recommeded_concentrations$lower_limits[1], recommeded_concentrations$upper_limits[1])
+      fsldl_recommendations <- c(recommeded_concentrations$lower_limits[2], recommeded_concentrations$upper_limits[2])
+      fsins_recommendations <- c(recommeded_concentrations$lower_limits[3], recommeded_concentrations$upper_limits[3])
+      fskol_recommendations <- c(recommeded_concentrations$lower_limits[4], recommeded_concentrations$upper_limits[4])
+      fpgluk_recommendations <- c(recommeded_concentrations$lower_limits[5], recommeded_concentrations$upper_limits[5])
+      
+      # Get current personal info and predictions
+      
+      curr_fshdl <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fshdl
+      curr_fsldl <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fsldl
+      curr_fsins <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fsins
+      curr_fskol <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fskol
+      curr_fpgluk <- concinfo.df[concinfo.df$subject_code == subject_code,]$current_fpgluk
+      
+      pred_fshdl <- concinfo.df[concinfo.df$subject_code == subject_code,]$fshdl
+      pred_fsldl <- concinfo.df[concinfo.df$subject_code == subject_code,]$fsldl
+      pred_fsins <- concinfo.df[concinfo.df$subject_code == subject_code,]$fsins
+      pred_fskol <- concinfo.df[concinfo.df$subject_code == subject_code,]$fskol
+      pred_fpgluk <- concinfo.df[concinfo.df$subject_code == subject_code,]$fpgluk
+    
+      lp_midpoint <- mean(accepted_intake.df$lp) * 0.50
+      
+      subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fshdl, lp, subsampling_tolerance)
+    
+      conc_plot1 <- ggplot(subsampled_intake.df) +
+        geom_point(aes(y=lp, x=fshdl, color=preference), size = point_size, show.legend = FALSE) +
+        #geom_vline(xintercept = fshdl_recommendations, linetype="solid", color = "black", linewidth=0.2) +
+        geom_vline(xintercept = pred_fshdl, linetype="solid", color = "black", linewidth=0.3) +
+        geom_vline(xintercept = curr_fshdl, linetype="dashed", color = "black", linewidth=0.3) +
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fshdl_recommendations[1], alpha = .2) + 
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=fshdl_recommendations[2], xmax=Inf, alpha = .2) + 
+        scale_x_continuous(limits=c(fshdl_scale_min, fshdl_scale_max), breaks=fshdl_recommendations) +
+        #scale_colour_gradient2(low=low_color, high=if (fshdl_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+        scale_color_gradientn(colours = gradient_colors) +
+        theme_bw() +
+        theme(panel.grid.minor = element_blank()) +
+        labs(x = "fS-HDL (mmol/l)", y = paste0(subject_code, " ", "\nlog-prob."))
+
+      subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fsldl, lp, subsampling_tolerance)
+      
+      conc_plot2 <- ggplot(subsampled_intake.df) +
+        geom_point(aes(y=lp, x=fsldl, color=preference), size = point_size, show.legend = FALSE) +
+        #geom_vline(xintercept = fsldl_recommendations, linetype="solid", color = "black", linewidth=0.2) +
+        geom_vline(xintercept = pred_fsldl, linetype="solid", color = "black", linewidth=0.3) +
+        geom_vline(xintercept = curr_fsldl, linetype="dashed", color = "black", linewidth=0.3) +
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fsldl_recommendations[1], alpha = .2) + 
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=fsldl_recommendations[2], xmax=Inf, alpha = .2) + 
+        scale_x_continuous(limits=c(fsldl_scale_min, fsldl_scale_max), breaks=fsldl_recommendations) +
+        #scale_colour_gradient2(low=low_color, high=if (fsldl_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+        scale_color_gradientn(colours = gradient_colors) +
+        theme_bw() +
+        theme(panel.grid.minor = element_blank()) +
+        theme(axis.text.y = element_blank()) +
+        labs(x = "fS-LDL (mmol/l)", y = element_blank())
+
+      subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fsins, lp, subsampling_tolerance)
+      
+      conc_plot3 <- ggplot(subsampled_intake.df) +
+        geom_point(aes(y=lp, x=fsins, color=preference), size = point_size, show.legend = FALSE) +
+        #geom_vline(xintercept = fsins_recommendations, linetype="solid", color = "black", linewidth=0.4) +
+        geom_vline(xintercept = pred_fsins, linetype="solid", color = "black", linewidth=0.3) +
+        geom_vline(xintercept = curr_fsins, linetype="dashed", color = "black", linewidth=0.3) +
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fsins_recommendations[1], alpha = .2) + 
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=fsins_recommendations[2], xmax=Inf, alpha = .2) + 
+        scale_x_continuous(limits=c(fsins_scale_min, fsins_scale_max), breaks=fsins_recommendations) +
+        #scale_colour_gradient2(low=low_color, high=if (fsins_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+        scale_color_gradientn(colours = gradient_colors) +
+        theme_bw() +
+        theme(panel.grid.minor = element_blank()) +
+        theme(axis.text.y = element_blank()) +
+        labs(x = "fS-Ins (mmol/l)", y = element_blank())
+
+      subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fskol, lp, subsampling_tolerance)
+      
+      conc_plot4 <- ggplot(subsampled_intake.df) +
+        geom_point(aes(y=lp, x=fskol, color=preference), size = point_size, show.legend = FALSE) +
+        #geom_vline(xintercept = fskol_recommendations, linetype="solid", color = "black", linewidth=0.4) +
+        geom_vline(xintercept = pred_fskol, linetype="solid", color = "black", linewidth=0.3) +
+        geom_vline(xintercept = curr_fskol, linetype="dashed", color = "black", linewidth=0.3) +
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fskol_recommendations[1], alpha = .2) + 
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=fskol_recommendations[2], xmax=Inf, alpha = .2) + 
+        scale_x_continuous(limits=c(fskol_scale_min, fskol_scale_max), breaks=fskol_recommendations) +
+        #scale_colour_gradient2(low=low_color, high=if (fskol_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+        scale_color_gradientn(colours = gradient_colors) +
+        theme_bw() +
+        theme(panel.grid.minor = element_blank()) +
+        theme(axis.text.y = element_blank()) +
+        labs(x = "fS-Chol (mmol/l)", y = element_blank())
+
+      subsampled_intake.df <- remove_overlapping_points(accepted_intake.df, fpgluk, lp, subsampling_tolerance)
+      
+      conc_plot5 <- ggplot(subsampled_intake.df) +
+        geom_point(aes(y=lp, x=fpgluk, color=preference), size = point_size, show.legend = FALSE) +
+        #geom_vline(xintercept = fpgluk_recommendations, linetype="solid", color = "black", linewidth=0.4) +
+        geom_vline(xintercept = pred_fpgluk, linetype="solid", color = "black", linewidth=0.3) +
+        geom_vline(xintercept = curr_fpgluk, linetype="dashed", color = "black", linewidth=0.3) +
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fpgluk_recommendations[1], alpha = .2) + 
+        annotate("rect",ymin=-Inf, ymax=Inf, xmin=fpgluk_recommendations[2], xmax=Inf, alpha = .2) + 
+        scale_x_continuous(limits=c(fpgluk_scale_min, fpgluk_scale_max), breaks=fpgluk_recommendations) +
+        #scale_colour_gradient2(low=low_color, high=if (fpgluk_accepted) normal_palette else failed_palette, midpoint=lp_midpoint) +
+        scale_color_gradientn(colours = gradient_colors) +
+        theme_bw() +
+        theme(panel.grid.minor = element_blank()) +
+        theme(axis.text.y = element_blank()) +
+        labs(x = "fP-Gluc (mmol/l)", y = element_blank())
+      
+      conc_plot <- grid.arrange(conc_plot1, conc_plot2, conc_plot3, conc_plot4, conc_plot5, ncol=5, padding=0, widths=c(1.4,1,1,1,1))
+      
+      conc_plots[[plot_index]] <- conc_plot
+    } # if recommendation exists
+  } # for all
+  
+  full_conc_plot <- grid.arrange(grobs = conc_plots, ncol=1, padding=0, heights=c(rep(1, plot_index-1),1.1))
+  #full_conc_plot <- grid.arrange(grobs = conc_plots, ncol=1, padding=0)
+  
+  #ggsave(plot_path, plot = full_conc_plot)
+  ggsave(plot_path, plot = full_conc_plot, device = cairo_ps)
+
+}
+
+```
+
+#sysdimet_lp_article_plot
+
+```{r sysdimet_lp_article_plot, cache=FALSE, eval=TRUE, echo=FALSE,message=FALSE, warning=FALSE, fig.width=7, fig.height=6, fig.keep='last'}
+
+subjects_with_failed_concs <- readRDS(paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary_with_concpreds_and_current.rds"))
+
+sysdimet_lp_plots(subjects_with_failed_concs[10:14,]$subject_code, "figures/sysdimet_fixed_concentrations.eps")
+
+```
+
+
+```{r sysdimet_lp_article_plot, cache=FALSE, eval=TRUE, echo=FALSE,message=FALSE, warning=FALSE, fig.width=7, fig.height=10, fig.keep='last'}
+# Only patients with non-optimal concentrations are included in the recommendation
+
+subjects_with_failed_concs <- readRDS(paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary_with_concpreds_and_current.rds"))
+
+#sysdimet_lp_plots(subjects_with_failed_concs[c(1:9,15:24),]$subject_code, "figures/sysdimet_fixed_concentrations_rest.pdf")
+sysdimet_lp_plots(subjects_with_failed_concs[c(15:24),]$subject_code, "figures/sysdimet_fixed_concentrations_rest2.pdf")
+
+```
+
+# Intake recommendation
+
+```{r result_plot_for_all_in_kontrolli_change}
+
+# Visualize the main results
+library(tibble)
+library(dplyr)
+
+simulation <- "X50_B50_A50_I50"
+
+intake.df <- readRDS(paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary_with_concpreds_and_current.rds"))
+
+recommendation <- colnames(intake.df)[4:(4+14)]
+
+#columns_with_icons <- c("person_id", (rbind(paste0(recommendation, "_icon"), recommendation)))
+
+cond_nutrients <- sysdimet_predictors[sysdimet_predictors$Condition >= 100,]
+
+# enforce reporting order by cond_nutrients$Name (from sysdimet_predictors) ---
+desired_order <- cond_nutrients$Name
+# keep only those that exist and reorder
+recommendation <- desired_order[desired_order %in% recommendation]
+
+# column headers aligned with the same order
+cond_nutrients_ord <- cond_nutrients[match(recommendation, cond_nutrients$Name), ]
+table_colnames <- c("", cond_nutrients_ord$ShortDescription)
+
+#table_colnames <- c("", cond_nutrients$ShortDescription)
+
+up_color <- "#C23B22"
+down_color <- "#00BFC4"
+down_color <- "#3A5874"
+keep_color <- "#000000"
+  
+recommendation_table.df <- intake.df %>%
+                              # Recommendation cell coloring conditional on difference from current value
+                              mutate(across(.cols = recommendation,
+                                            .fns = ~case_when(
+                                               get(glue::glue("current_{cur_column()}")) <= .x ~ up_color,
+                                               get(glue::glue("current_{cur_column()}"))  > .x ~ down_color,
+                                               get(glue::glue("current_{cur_column()}"))  == .x ~ keep_color,
+                                            ),
+                                            .names = "{.col}_color")) %>%
+                              # Cell bolding conditional on amount of the difference (30%)
+                              mutate(across(.cols = recommendation,
+                                            .fns = ~case_when(
+                                               abs(((get(glue::glue("current_{cur_column()}"))) - .x) / .x * 100) >= 30 ~ TRUE,
+                                               abs(((get(glue::glue("current_{cur_column()}"))) - .x) / .x * 100) < 30 ~ FALSE,
+                                               .default = FALSE,
+                                            ),
+                                            .names = "{.col}_bold")) %>%
+                              # Round, format and paste as multiline-string with CI
+                              mutate(across(.cols = all_of(recommendation),
+                                            .fns = ~linebreak(paste0(
+                                              "${_{",
+                                              format(round(get(glue::glue("current_{cur_column()}")), cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals), 
+                                                     nsmall = cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals),
+                                              "\\rightarrow}}$ \n",
+                                              format(round(.x, cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals), 
+                                                     nsmall = cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals),
+                                              "\n${^{\\left[",
+                                              format(round(get(glue::glue("{cur_column()}_lCI")), cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals), 
+                                                     nsmall = cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals),
+                                              "; ", 
+                                              format(round(get(glue::glue("{cur_column()}_uCI")), cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals), 
+                                                    nsmall = cond_nutrients[cond_nutrients$Name == {cur_column()},]$Decimals), 
+                                              "\\right]}}$"), 
+                                              align="c"),
+                                            .names = "{.col}")) %>%
+                                            select(c("subject_code",
+                                                     recommendation,
+                                                     paste0(recommendation, "_color"),
+                                                     paste0(recommendation, "_bold"),
+                                                     "subject_code"))
+# this is replaced by upper
+  
+#                              select(c("subject_code", recommendation, paste0(recommendation,"_color"), #paste0(recommendation,"_bold"), "subject_code"))
+
+# Render PDF table and keep .tex 
+
+fixed_concs.df <- recommendation_table.df[recommendation_table.df$subject_code %in% subjects_with_failed_concs$subject_code,]
+
+kable(fixed_concs.df[1:16], format = "latex", escape = F, booktabs = T, row.names = FALSE, align = c("r", rep("c",16)), 
+   col.names = table_colnames,
+   caption = "Personal intake recommendations for Sysdimet study control cohort with the current intake, recommendation most fitting to model, and 90\\%-probability range of recommendations.") %>%
+    kable_styling(latex_options="scale_down") %>%  
+    kable_styling(latex_options = c("basic", "condensed"), full_width = TRUE) %>%
+   row_spec(0,bold=TRUE) %>%
+   column_spec(1, color = "#000000") %>%
+   column_spec(2, color = fixed_concs.df[,17], bold = fixed_concs.df[,32], underline = fixed_concs.df[,32]) %>%
+   column_spec(3, color = fixed_concs.df[,18], bold = fixed_concs.df[,33], underline = fixed_concs.df[,33]) %>%
+   column_spec(4, color = fixed_concs.df[,19], bold = fixed_concs.df[,34], underline = fixed_concs.df[,34]) %>%
+   column_spec(5, color = fixed_concs.df[,20], bold = fixed_concs.df[,35], underline = fixed_concs.df[,35]) %>%
+   column_spec(6, color = fixed_concs.df[,21], bold = fixed_concs.df[,36], underline = fixed_concs.df[,36]) %>%
+   column_spec(7, color = fixed_concs.df[,22], bold = fixed_concs.df[,37], underline = fixed_concs.df[,37]) %>%
+   column_spec(8, color = fixed_concs.df[,23], bold = fixed_concs.df[,38], underline = fixed_concs.df[,38]) %>%
+   column_spec(9, color = fixed_concs.df[,24], bold = fixed_concs.df[,39], underline = fixed_concs.df[,39]) %>%
+   column_spec(10, color = fixed_concs.df[,25], bold = fixed_concs.df[,40], underline = fixed_concs.df[,40]) %>%
+   column_spec(11, color = fixed_concs.df[,26], bold = fixed_concs.df[,41], underline = fixed_concs.df[,41]) %>%
+   column_spec(12, color = fixed_concs.df[,27], bold = fixed_concs.df[,42], underline = fixed_concs.df[,42]) %>%
+   column_spec(13, color = fixed_concs.df[,28], bold = fixed_concs.df[,43], underline = fixed_concs.df[,43]) %>%
+   column_spec(14, color = fixed_concs.df[,29], bold = fixed_concs.df[,44], underline = fixed_concs.df[,44]) %>%
+   column_spec(15, color = fixed_concs.df[,30], bold = fixed_concs.df[,45], underline = fixed_concs.df[,45]) %>%
+   column_spec(16, color = fixed_concs.df[,31], bold = fixed_concs.df[,46], underline = fixed_concs.df[,46]) %>%   save_kable(file = "tables/recommendations_sysdimet_change.pdf", keep_tex = TRUE)
+
+```
+
+
+```{r diet_strategies_plot, fig.width=7, fig.height=8}
+library(dplyr)
+library(ggplot2)
+
+all_contributions.df <- data.frame()
+
+simulation <- "X50_B50_A50_I50"
+
+for (person_id in 1:90)
+{
+  contr_file <- paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/details/contributions_",person_id,".rds")
+  
+  if (file.exists(contr_file)) {
+    contributions.df <- readRDS(contr_file)
+    
+    # contributions.df file contain also CIs but we visualize now just the expected value
+    contributions.df <- contributions.df[c('queried_nodes','concentration','contributions')]
+    
+    all_contributions.df <- rbind(all_contributions.df, cbind(person_id, contributions.df))
+  }
+}
+
+colnames(all_contributions.df) <- c("person_id", "nutrient", "concentration", "contributions")
+
+# Calculate mean contributions of nutrients for sorting them
+
+mean_contributions <- all_contributions.df %>%
+  filter(nutrient != 'base') %>%
+  group_by(nutrient) %>%
+  summarise(mean_abs_contribution = mean(abs(as.numeric(contributions)), na.rm = TRUE)) %>%
+  ungroup() %>%
+  select(nutrient, mean_abs_contribution) 
+
+mean_contributions <- mean_contributions %>%  left_join(sysdimet_predictors, by = join_by(nutrient == Name)) 
+
+# Join the mean_abs_contribution column to main data frame for sorting
+df <- all_contributions.df %>%
+  left_join(mean_contributions, by = "nutrient") 
+
+# Baselevel of concentration is always sorted first
+df[df$nutrient == "base",]$mean_abs_contribution <- 100
+
+# Calculate the cumulative concentrations 
+cumulative_concs <- df %>% 
+     group_by(person_id, concentration) %>%
+     arrange(desc(abs(mean_abs_contribution))) %>%
+     mutate(predicted_concentration = cumsum(contributions)) %>%
+     arrange(abs(mean_abs_contribution)) %>%
+     mutate(nutrient=factor(nutrient, levels=nutrient)) %>%
+     mutate(person_id=factor(person_id))
+
+
+# Add subject codes for plotting and personal limits
+subject_codes <- data.frame()
+limit_data <- data.frame()
+subjects <- levels(sysdimet$SUBJECT_ID)
+
+for (person_id in as.numeric(levels(cumulative_concs$person_id)))
+{
+  subject_code <- subjects[person_id]
+  subject_id <- as.numeric(gsub("S","",subject_code))
+  
+  subject_codes <- rbind(subject_codes, c(person_id, subject_id, subject_code))  
+  
+  # Normal ranges of concentration are personalized
+  personal_info <- head(sysdimet[sysdimet$SUBJECT_ID == subject_code,],1)
+  recommeded_concentrations <- mebn.get_personal_sysdimet_guidelines(personal_info)
+
+  l.df <- data.frame(concentration = sysdimet_targets$Name, lower_limits = as.vector(recommeded_concentrations$lower_limits), upper_limits = as.vector(recommeded_concentrations$upper_limits))
+  
+  limit_data <- rbind(limit_data, l.df)
+}
+
+limit_data <- unique(limit_data)
+colnames(subject_codes) <- c("person_id", "subject_id", "subject_code")
+
+cumulative_concs <- cumulative_concs %>% left_join(subject_codes, join_by(person_id))
+cumulative_concs$subject_code <- factor(cumulative_concs$subject_code)
+cumulative_concs$subject_id <- factor(cumulative_concs$subject_id)
+
+# Include personal diet clustering
+#diet_clusters$person_id <- factor(diet_clusters$person_id)
+#diet_clusters$diet_cluster <- factor(diet_clusters$diet_cluster)
+
+#cumulative_concs <- cumulative_concs %>% left_join(diet_clusters, join_by(person_id))
+
+# annotate("rect",ymin=-Inf, ymax=Inf, xmin=-Inf, xmax=fshdl_recommendations[1], alpha = .2) + 
+# annotate("rect",ymin=-Inf, ymax=Inf, xmin=fshdl_recommendations[2], xmax=Inf, alpha = .2) + 
+
+nutrient_labels <- setNames(cumulative_concs$ShortDescription, cumulative_concs$nutrient)
+nutrient_labels <- paste0("+ ", nutrient_labels[!duplicated(names(nutrient_labels))])
+nutrient_labels[16] <- "Baseline"
+
+conc_labels <- c(fshdl = "HDL-C (mmol/l)", fsldl = "LDL-C (mmol/l)", fsins = "Insulin (mmol/l)", fskol = "TC (mmol/l)", fpgluk = "Glucose (mmol/l)")
+
+#library("viridis")
+
+simulation <- "X50_B50_A50_I50"
+subjects_with_failed_concs <- readRDS(paste0("patient_summary/sysdimet/gamma_qr_mv/simulation",simulation,"/recommendation_summary_with_concpreds_and_current.rds"))
+
+cumulative_concs$example <- cumulative_concs$subject_id %in% subjects_with_failed_concs[10:14,]$subject_code 
+cumulative_concs$is104 <- cumulative_concs$subject_id %in% c(104) 
+
+cumulative_concs$highlight_alpha <- ifelse(cumulative_concs$example, 0.9, 0.8)
+cumulative_concs$highlight_width <- ifelse(cumulative_concs$example, 0.7, 0.7)
+cumulative_concs$highlight_type <- ifelse(cumulative_concs$example, 1, 5)
+
+p <- ggplot(cumulative_concs) +
+   geom_point(aes(x = predicted_concentration, y = nutrient, color = subject_id), size = 0.7, show.legend = FALSE) +
+   geom_path(aes(x = predicted_concentration, y = nutrient, group = subject_id, color = subject_id, linewidth=0.6, linetype = 1), show.legend = FALSE) +
+   geom_vline(data = limit_data, aes(xintercept = upper_limits), linetype = "dashed", color = "#444444") +
+   geom_vline(data = limit_data, aes(xintercept = lower_limits), linetype = "dashed", color = "#444444") +
+   scale_linewidth_continuous(range = c(0.6, 0.8))  +
+   scale_alpha_continuous(range = c(0.4, 1.0))  +
+   scale_linetype_binned() +
+   facet_wrap(~concentration,scales = "free_x", labeller = labeller(concentration = conc_labels)) +
+   scale_y_discrete(labels = nutrient_labels) +
+   theme_bw() +
+   labs(x = element_blank(), y = element_blank(), color="Subject") +
+   guides(color = guide_legend(override.aes = list(alpha = 1, size = 1)))
+
+ p
+
+ggsave("figures/sysdimet_diet_strategies.pdf", plot = p)
+#ggsave("figures/sysdimet_diet_strategies.eps", plot = p, device = cairo_ps)
+
+```
+
+```{r vitamin_effects, fig.width=8, fig.height=6}
+library(ggplot2)
+
+#conts <- as.data.frame(cumulative_concs[cumulative_concs$nutrient != "base",])
+conts <- as.data.frame(cumulative_concs[cumulative_concs$nutrient %in% c("cvit","dvit"),])
+
+conts$abs_contribution <- abs(as.numeric(conts$contributions))
+
+p <- ggplot(conts, aes(fill=nutrient, y=abs_contribution, x=reorder(subject_code, -abs_contribution))) + 
+    geom_bar(position="stack", stat="identity") +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+    facet_wrap(~concentration, scales = "free", labeller = labeller(concentration = conc_labels)) +
+    xlab("Patients") +
+    ylab("Absolute contribution of nutrients")
+p
+ 
+ggsave("figures/sysdimet_diet_vitamin_effects.pdf", plot = p)
+
+```
+
+
+
+```{r diet_strategies_table}
+library(dplyr)
+library(tidyr)
+library(purrr)
+
+# Get unique concentrations
+concentrations <- unique(cumulative_concs$concentration)
+
+# Loop through each concentration and create summary statistics
+summary_dfs <- lapply(concentrations, function(conc) {
+  cumulative_concs %>%
+  ungroup() %>%
+    select(nutrient, concentration, contributions) %>%
+    filter(concentration == conc) %>%
+    filter(nutrient != "base") %>%
+    group_by(nutrient) %>%
+    summarise(
+      avg_contribution = round(mean(as.numeric(contributions)),2), 
+      min_contribution = round(min(as.numeric(contributions)),2),
+      max_contribution = round(max(as.numeric(contributions)),2)
+    ) %>%
+    select(nutrient, min_contribution, max_contribution) %>%
+    # Rename the columns to include the concentration name
+    rename_with(~ paste0(.x, "_", conc), -nutrient)
+})
+
+# unused additional summaries
+#minmax_contribution = paste0(round(min(as.numeric(contributions)),2), " - ", round(max(as.numeric(contributions)),2))
+#sd_contribution = round(sd(as.numeric(contributions)),2)
+
+# Merge the summary data frames into a single data frame
+strategy_summary.df <- reduce(summary_dfs, full_join, by = "nutrient")
+
+strategy_summary.df <- strategy_summary.df %>%
+  left_join(mean_contributions, by = "nutrient") %>%
+  arrange(desc(mean_abs_contribution))
+
+# ShortDescription comes from mean_contributions
+strategy_summary.df$nutrient <- strategy_summary.df$ShortDescription
+strategy_summary.df <- strategy_summary.df[order(strategy_summary.df$mean_abs_contribution, decreasing = TRUE),]
+strategy_summary.df <- subset(strategy_summary.df, select = c(1:11))
+
+kable(strategy_summary.df, "latex", escape = F, booktabs = T, row.names = FALSE, digits = 2,align="lcccccccccc",
+  col.names = c("Nutrient", "Min", "Max", "Min", "Max", "Min", "Max", "Min", "Max", "Min", "Max")) %>%
+  add_header_above(c(" " = 1, "fS-HDL" = 2, "fS-LDL" = 2, "fS-Ins" = 2, "fS-Chol" = 2, "fp-Gluc" = 2), escape = F) %>%
+  column_spec(1, width = "7em") %>%
+  kable_styling(latex_options="scale_down") %>%  
+  kable_styling(latex_options = c("basic", "condensed"), full_width = TRUE) %>%
+  row_spec(0,bold=TRUE) %>%
+  save_kable(file = "tables/sysdimet_diet_strategies.pdf", keep_tex = TRUE)
+
+```
+
+
+```{r diet_strategies_table_percentages}
+library(dplyr)
+library(tidyr)
+library(purrr)
+
+# Get unique concentrations
+concentrations <- unique(cumulative_concs$concentration)
+
+# Loop through each concentration and create summary statistics
+summary_dfs <- lapply(concentrations, function(conc) {
+  cumulative_concs %>%
+  ungroup() %>%
+    select(nutrient, concentration, contributions, predicted_concentration) %>%
+    filter(concentration == conc) %>%
+    filter(nutrient != "base") %>%
+    mutate(contribution_percentage = as.numeric(contributions) / predicted_concentration * 100) %>%
+    group_by(nutrient) %>%
+    summarise(
+      min_percentage = paste0(round(min(contribution_percentage),1),"%"),
+      max_percentage = paste0(round(max(contribution_percentage),1),"%"),
+      avg_percentage = paste0(round(mean(contribution_percentage),1),"%")
+    ) %>%
+    select(nutrient, min_percentage, max_percentage) %>%
+    rename_with(~ paste0(.x, "_", conc), -nutrient)
+})
+
+
+# Merge the summary data frames into a single data frame
+strategy_summary.df <- reduce(summary_dfs, full_join, by = "nutrient")
+
+strategy_summary.df <- strategy_summary.df %>%
+  left_join(mean_contributions, by = "nutrient") %>%
+  arrange(desc(mean_abs_contribution))
+
+# ShortDescription comes from mean_contributions
+strategy_summary.df$nutrient <- strategy_summary.df$ShortDescription
+strategy_summary.df <- strategy_summary.df[order(strategy_summary.df$mean_abs_contribution, decreasing = TRUE),]
+strategy_summary.df <- subset(strategy_summary.df, select = c(1:11))
+
+kable(strategy_summary.df, "latex", escape = F, booktabs = T, row.names = FALSE, digits = 2,align="lcccccccccc",
+  col.names = c("Nutrient", "Min", "Max", "Min", "Max", "Min", "Max", "Min", "Max", "Min", "Max")) %>%
+  add_header_above(c(" " = 1, "fS-HDL" = 2, "fS-LDL" = 2, "fS-Ins" = 2, "fS-Chol" = 2, "fp-Gluc" = 2), escape = F) %>%
+  column_spec(1, width = "7em") %>%
+  kable_styling(latex_options="scale_down") %>%  
+  kable_styling(latex_options = c("basic", "condensed"), full_width = TRUE) %>%
+  row_spec(0,bold=TRUE) %>%
+  save_kable(file = "tables/sysdimet_diet_strategies_percentages.pdf", keep_tex = TRUE)
+
+```
+
+
+```{r}
+library(kableExtra) # for HTML and Latex tables
+
+# personal_effects is gathered in the previous block
+
+effect_summary <- personal_effects %>% 
+  group_by(effect) %>%
+  dplyr::summarise(
+                effect_avg = mean(as.numeric(value)),
+                effect_sd = sd(as.numeric(value)),                 
+                min_personal = min(as.numeric(value)),
+                min_personal_lCI = as.numeric(value_lCI[which.min(as.numeric(value))]),
+                min_personal_uCI = as.numeric(value_uCI[which.min(as.numeric(value))]),
+                max_personal = max(as.numeric(value)),
+                max_personal_lCI = as.numeric(value_lCI[which.max(as.numeric(value))]),
+                max_personal_uCI = as.numeric(value_uCI[which.max(as.numeric(value))]),
+                total_personal = abs(min_personal) + abs(max_personal)
+  ) %>%
+  arrange(desc(total_personal)) %>%
+  top_n(20)
+
+effect_summary_table.df <- data.frame(effect <- effect_summary$effect, row.names = NULL)
+
+effect_summary_table.df$effect_avg <- linebreak(paste0(format(round(effect_summary$effect_avg,2), nsmall=2)))
+effect_summary_table.df$effect_sd <- linebreak(paste0(format(round(effect_summary$effect_sd,2), nsmall=2)))
+
+effect_summary_table.df$min_personal <- linebreak(paste0(format(round(effect_summary$min_personal,2), nsmall=2),"\n$\\left[",format(round(effect_summary$min_personal_lCI,2), nsmall=2),"; ",format(round(effect_summary$min_personal_uCI,2), nsmall=2),"\\right]$"), align = "c")
+
+effect_summary_table.df$max_personal <- linebreak(paste0(format(round(effect_summary$max_personal,2), nsmall=2),"\n$\\left[",format(round(effect_summary$max_personal_lCI,2), nsmall=2),"; ",format(round(effect_summary$max_personal_uCI,2), nsmall=2),"\\right]$"), align = "c")
+
+colnames(effect_summary_table.df) <- c("effect", "effect_avg", "effect_sd", "min_personal", "max_personal")
+
+# lookup dataframe for pretty effect names
+all_effects <- expand.grid(predictor = sysdimet_predictors$Name, target = sysdimet_targets$Name)
+all_descs <- expand.grid(predictor = sysdimet_predictors$ShortDescription, target = sysdimet_targets$ShortDescription)
+effect_desc.df <- data.frame(effect <- paste0(all_effects$predictor,"_",all_effects$target), row.names = NULL)
+effect_desc.df$desc <- paste0(effect <- paste0(all_descs$predictor," -> ",all_descs$target))
+effect_desc.df$nutrient <- all_descs$predictor
+effect_desc.df$concentration <- all_descs$target
+colnames(effect_desc.df) <- c("effect", "effect_description", "nutrient", "concentration")
+
+effect_summary_table.df <- effect_summary_table.df %>% left_join(effect_desc.df, by = "effect")
+
+kable(effect_summary_table.df[c(6,2:5)], "latex", escape = F, booktabs = T, row.names = FALSE, digits = 2,align="lccccccccccc",
+  col.names = c("Effect", "Avg. effect", "Effect sd.", "Min. personal effect", "Max personal effect")) %>%
+  column_spec(1, width = "7em") %>%
+  kable_styling(latex_options="scale_down") %>%  
+  kable_styling(latex_options = c("basic", "condensed"), full_width = TRUE) %>%
+  row_spec(0,bold=TRUE) %>%
+  save_kable(file = "tables/sysdimet_effects.pdf", keep_tex = TRUE)
+```
+

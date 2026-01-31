@@ -1,0 +1,560 @@
+---
+title: "Stan model diagnostics"
+output: html_notebook
+---
+
+```{r}
+source("mebn/v3/MEBNv3.r")
+multivariate_model_name <- paste0(sysdimet_targets$Name, collapse = "_")
+fit <- mebn.get_localfit(multivariate_model_name, "models/sysdimet/BLMM_gamma_qr_mv")
+
+#multivariate_model_name <- paste0(dialysis_targets$Name, collapse = "_")
+#fit <- mebn.get_localfit(multivariate_model_name, "models/dialysis/BLMM_gamma_mv_cross/two_levels")
+
+# Assume latest input data to Stan is here
+stanDat <- readRDS("stanDat.rds")
+study <- "dialysis"
+```
+
+
+
+```{r}
+# =====================================================================
+# RStan diagnostics with means/medians + parameter family breakdown
+# =====================================================================
+stan_diagnostics <- function(fit, td_cap = NA_integer_,
+                                      family_regex = list(
+                                        intercept = "^beta_Intercept(\\[|$)",
+                                        fixed     = "^theta_q(\\[|$)",
+                                        sigma_g   = "^stacked_sigma_b_g(\\[|$)",
+                                        sigma_s   = "^stacked_sigma_b_s(\\[|$)",
+                                        L_g       = "^L_g(\\[|$)",
+                                        L_s       = "^L_s(\\[|$)",
+                                        alpha     = "^(log_)?alpha(\\[|$)|^g_alpha(\\[|$)"
+                                      )) {
+
+  stopifnot(inherits(fit, "stanfit"))
+
+  # ---- Sampler diagnostics from rstan ----
+  sp <- rstan::get_sampler_params(fit, inc_warmup = FALSE)  # list per chain
+  vars <- c("divergent__", "treedepth__", "energy__", "stepsize__")
+  max_iter <- max(vapply(sp, nrow, 1L))
+  
+  a <- array(NA_real_, dim = c(max_iter, length(sp), length(vars)),
+             dimnames = list(NULL, paste0("chain", seq_along(sp)), vars))
+  
+  for (ch in seq_along(sp)) {
+    mm <- sp[[ch]][, vars[vars %in% colnames(sp[[ch]])], drop = FALSE]
+    a[seq_len(nrow(mm)), ch, colnames(mm)] <- as.matrix(mm)
+  }
+  
+  div <- a[, , "divergent__", drop = FALSE]
+  td  <- a[, , "treedepth__", drop = FALSE]
+  en  <- a[, , "energy__", drop = FALSE]
+  ss  <- a[, , "stepsize__", drop = FALSE]
+
+  nch <- dim(div)[2]
+  iter_per_chain <- dim(div)[1]
+
+  # Divergences
+  div_by_chain <- colSums(div[, , 1] > 0, na.rm = TRUE)
+  div_rate     <- sum(div, na.rm = TRUE) / (iter_per_chain * nch)
+
+  # Treedepth
+  td_mat   <- td[, , 1, drop = TRUE]
+  td_obs_max <- suppressWarnings(max(td_mat, na.rm = TRUE))
+  td_hit_rate <- mean(td_mat >= td_obs_max, na.rm = TRUE)  # hits at observed max
+
+  # E-BFMI per chain
+  bfmi <- vapply(seq_len(nch), function(c) {
+    e <- en[, c, 1]; e <- e[is.finite(e)]
+    if (length(e) > 2 && stats::var(e) > 0) {
+      mean(diff(e)^2, na.rm = TRUE) / stats::var(e, na.rm = TRUE)
+    } else NA_real_
+  }, 0.0)
+
+  # ---- Parameter summaries using 'posterior' ----
+  if (!requireNamespace("posterior", quietly = TRUE)) {
+    stop("Please install.packages('posterior')")
+  }
+  dr <- posterior::as_draws(fit)
+  sm <- posterior::summarize_draws(dr, "rhat", "ess_bulk", "ess_tail")
+
+  # Overall aggregates
+  agg <- within(list(), {
+    rhat_max   <- max(sm$rhat, na.rm = TRUE)
+    rhat_mean  <- mean(sm$rhat, na.rm = TRUE)
+    rhat_median<- stats::median(sm$rhat, na.rm = TRUE)
+
+    ess_bulk_min   <- min(sm$ess_bulk, na.rm = TRUE)
+    ess_bulk_mean  <- mean(sm$ess_bulk, na.rm = TRUE)
+    ess_bulk_median<- stats::median(sm$ess_bulk, na.rm = TRUE)
+    ess_bulk_max   <- max(sm$ess_bulk, na.rm = TRUE)
+
+    ess_tail_min   <- min(sm$ess_tail, na.rm = TRUE)
+    ess_tail_mean  <- mean(sm$ess_tail, na.rm = TRUE)
+    ess_tail_median<- stats::median(sm$ess_tail, na.rm = TRUE)
+    ess_tail_max   <- max(sm$ess_tail, na.rm = TRUE)
+  })
+
+  # Optional family-level breakdown (max Rhat, min ESS per family)
+  family_rows <- lapply(names(family_regex), function(nm) {
+    idx <- grepl(family_regex[[nm]], sm$variable)
+    if (!any(idx)) return(NULL)
+    data.frame(
+      family    = nm,
+      n_params  = sum(idx),
+      rhat_max  = max(sm$rhat[idx], na.rm = TRUE),
+      essb_min  = min(sm$ess_bulk[idx], na.rm = TRUE),
+      esst_min  = min(sm$ess_tail[idx], na.rm = TRUE),
+      stringsAsFactors = FALSE
+    )
+  })
+  family_table <- do.call(rbind, family_rows)
+
+  # Stepsize median by chain
+  stepsize <- if (all(is.na(ss))) NULL else apply(ss[, , 1, drop = TRUE], 2, stats::median, na.rm = TRUE)
+
+  # ---- Print compact report ----
+  cat("\n=== HMC Diagnostics (RStan, fine-tuned) ===\n")
+  cat(sprintf("Chains: %d | Iter/post-warmup per chain: %d\n", nch, iter_per_chain))
+  cat(sprintf("Divergences: total=%d (%.2f%%) | by chain: %s\n",
+              sum(div_by_chain), 100*div_rate, paste(div_by_chain, collapse = " ")))
+
+  if (!is.na(td_cap)) {
+    cat(sprintf("Treedepth: observed max=%s | configured cap=%s | hit rate at observed max=%.2f%%\n",
+                td_obs_max, td_cap, 100*td_hit_rate))
+  } else {
+    cat(sprintf("Treedepth: observed max=%s | hit rate at observed max=%.2f%%\n",
+                td_obs_max, 100*td_hit_rate))
+  }
+
+  cat(sprintf("E-BFMI (per chain): %s | min=%.3f\n",
+              paste(sprintf("%.3f", bfmi), collapse = " "), suppressWarnings(min(bfmi, na.rm = TRUE))))
+
+  cat(sprintf("Rhat: max=%.3f | mean=%.3f | median=%.3f\n",
+              agg$rhat_max, agg$rhat_mean, agg$rhat_median))
+
+  cat(sprintf("ESS bulk: min=%s | mean=%s | median=%s | max=%s\n",
+              format(agg$ess_bulk_min, digits = 4),
+              format(agg$ess_bulk_mean, digits = 4),
+              format(agg$ess_bulk_median, digits = 4),
+              format(agg$ess_bulk_max, digits = 4)))
+
+  cat(sprintf("ESS tail: min=%s | mean=%s | median=%s | max=%s\n",
+              format(agg$ess_tail_min, digits = 4),
+              format(agg$ess_tail_mean, digits = 4),
+              format(agg$ess_tail_median, digits = 4),
+              format(agg$ess_tail_max, digits = 4)))
+
+  if (!is.null(stepsize)) {
+    cat("Stepsize (median by chain):", paste(sprintf("%.4g", stepsize), collapse = " "), "\n")
+  }
+
+  if (!is.null(family_table) && nrow(family_table) > 0) {
+    cat("\n-- Family-level checks (max Rhat, min ESS) --\n")
+    print(family_table, row.names = FALSE)
+  }
+
+  invisible(list(
+    divergences = list(per_chain = div_by_chain, rate = div_rate),
+    treedepth   = list(observed_max = td_obs_max, cap = td_cap, hit_rate_at_obs_max = td_hit_rate),
+    bfmi        = list(per_chain = bfmi, min = suppressWarnings(min(bfmi, na.rm = TRUE))),
+    aggregates  = agg,
+    family_table = family_table,
+    stepsize    = stepsize
+  ))
+}
+
+```
+
+```{r}
+out <- stan_diagnostics(fit, td_cap = 12)
+out
+
+```
+
+```{r}
+#
+# Divergence statistics
+#
+
+library(posterior)
+
+# 0) Divergent flags (post-warmup) as a logical vector aligned to draws rows
+get_divergent_flags <- function(fit) {
+  sp <- rstan::get_sampler_params(fit, inc_warmup = FALSE)
+  # bind chains; each row = 1 post-warmup draw
+  as.logical(do.call(rbind, sp)[, "divergent__"])
+}
+
+# 1) Family map (regex → variable names)
+get_family_vars <- function(fit, family_regex) {
+  all_vars <- variables(as_draws(fit))
+  lapply(family_regex, function(rx) all_vars[grepl(rx, all_vars)])
+}
+
+# 2) Divergences per family (fast; no draws)
+divergences_per_family <- function(fit, family_regex) {
+  div <- get_divergent_flags(fit)
+  n_div <- sum(div)
+  n_tot <- length(div)
+  fam_vars <- get_family_vars(fit, family_regex)
+  # For documentation it’s enough to report the global divergence rate;
+  # but we can also say how many parameters are in each family.
+  data.frame(
+    family = names(family_regex),
+    n_params = vapply(fam_vars, length, 1L),
+    n_divergences_global = n_div,       # same for all families (diagnostic is global)
+    div_rate_global = n_div / n_tot
+  )
+}
+
+# 3) Hotspot score per parameter, processed family-by-family (no ranks)
+#    Score = |mean(z | div) - mean(z | no-div)|  where z = standardized draws per parameter.
+#    This is cheap, robust enough, and correlates well with the rank-based score.
+family_hotspots <- function(fit, family_regex,
+                            cap_per_family = 250,    # set to Inf for all variables
+                            top = 20) {
+
+  div <- get_divergent_flags(fit)
+  # We'll pull draws as a draws_matrix for selected variables only, per family
+  res <- list()
+
+  for (nm in names(family_regex)) {
+    rx <- family_regex[[nm]]
+    # Get variable names in this family
+    fam_vars <- variables(as_draws(fit))
+    fam_vars <- fam_vars[grepl(rx, fam_vars)]
+    if (length(fam_vars) == 0) next
+
+    # Optional cap for speed on huge families (e.g., L_* with thousands of entries)
+    if (is.finite(cap_per_family) && length(fam_vars) > cap_per_family) {
+      set.seed(1)
+      fam_vars <- sample(fam_vars, cap_per_family)
+    }
+
+    dm <- as_draws_matrix(fit, variables = fam_vars)  # draws x vars
+    # Standardize columns (z) to put all params on comparable scale
+    mu  <- colMeans(dm)
+    sdv <- apply(dm, 2, sd)
+    sdv[sdv == 0] <- 1
+    z <- sweep(sweep(dm, 2, mu, "-"), 2, sdv, "/")
+
+    # Group means by divergent flag
+    if (sum(div) == 0 || sum(!div) == 0) {
+      # no divergences, trivial
+      diff_abs <- rep(0, ncol(z))
+    } else {
+      m_div   <- colMeans(z[div, , drop = FALSE])
+      m_nodiv <- colMeans(z[!div, , drop = FALSE])
+      diff_abs <- abs(m_div - m_nodiv)
+    }
+
+    ord <- order(diff_abs, decreasing = TRUE)
+    k <- min(top, length(ord))
+    res[[nm]] <- data.frame(
+      family = nm,
+      variable = colnames(z)[ord][seq_len(k)],
+      hotspot_score = diff_abs[ord][seq_len(k)],
+      stringsAsFactors = FALSE
+    )
+  }
+  do.call(rbind, res)
+}
+
+# 4) Representative traces per family:
+#    choose: (a) worst Rhat vars, and (b) top hotspot vars (union, capped)
+representative_trace_vars <- function(fit, family_regex,
+                                      per_family_rhat = 3,
+                                      per_family_hot = 3,
+                                      cap_per_family = 250) {
+  dr  <- as_draws(fit)
+  summ <- summarize_draws(dr, "rhat")
+
+  # Worst-Rhat by family
+  fam_vars <- get_family_vars(fit, family_regex)
+  pick_rhat <- lapply(names(fam_vars), function(nm) {
+    v <- fam_vars[[nm]]
+    if (length(v) == 0) return(character(0))
+    if (is.finite(cap_per_family) && length(v) > cap_per_family) {
+      set.seed(1); v <- sample(v, cap_per_family)
+    }
+    ss <- summ[summ$variable %in% v, c("variable","rhat")]
+    ss <- ss[order(ss$rhat, decreasing = TRUE), ]
+    head(ss$variable, per_family_rhat)
+  })
+  names(pick_rhat) <- names(fam_vars)
+
+  # Hotspots by family (re-use function above; cheap because per family & capped)
+  hot <- family_hotspots(fit, family_regex, cap_per_family = cap_per_family, top = per_family_hot)
+
+  # Union per family
+  out <- lapply(names(fam_vars), function(nm) {
+    c(pick_rhat[[nm]],
+      hot$variable[hot$family == nm])
+  })
+  names(out) <- names(fam_vars)
+  out
+}
+
+```
+
+```{r}
+family_regex <- list(
+  intercept = "^beta_Intercept(\\[|$)",
+  fixed     = "^theta_q(\\[|$)",
+  sigma_g   = "^stacked_sigma_b_g(\\[|$)",
+  sigma_s   = "^stacked_sigma_b_s(\\[|$)",
+  L_g       = "^L_g(\\[|$)",   # Cholesky elements
+  L_s       = "^L_s(\\[|$)",
+  alpha     = "^log_alpha(\\[|$)"  # only free params; exclude g_alpha
+)
+
+pick_top_rhat_per_family <- function(fit, family_regex, top = 1) {
+  sm   <- rstan::summary(fit)$summary          # small matrix; no draws
+  vars <- rownames(sm)
+
+  picks <- lapply(names(family_regex), function(nm) {
+    idx <- grepl(family_regex[[nm]], vars)
+    fam <- vars[idx]
+    if (!length(fam)) return(character(0))
+    ord <- order(sm[fam, "Rhat"], decreasing = TRUE)
+    head(fam[ord], min(top, length(fam)))
+  })
+  setNames(picks, names(family_regex))
+}
+
+#top_vars <- pick_top_rhat_per_family(fit, family_regex, top = 2)  # e.g., top 2 per family
+#str(top_vars)
+
+```
+
+```{r}
+library(bayesplot)
+library(ggplot2)
+library(dplyr)
+library(viridis)
+
+# Combine traces from multiple families on the same page.
+# - 'picks' is a named list: family -> character vector of parameter names
+# - parameters are paginated across all families (order = by 'order_by': "family" or "name")
+# - facet labels include "Family: param"
+plot_traces <- function(
+  fit,
+  picks,                                  # named list: family -> character vector of parameter names
+  outdir = "figures/traces_mixed",
+  file_stub = "trace_all",
+  ncol = 2,
+  rows_per_page = 3,
+  row_height = 2.2,
+  page_width = 8.0,
+  order_by = c("family","name"),          # ordering of facets
+  free_y = TRUE,
+  legend_once = TRUE,                     # show legend only on the first (or chosen) page
+  legend_on_page = 1,                     # which page shows the legend (if legend_once=TRUE)
+  seed = 1
+) {
+  stopifnot(is.list(picks), length(picks) > 0)
+  order_by <- match.arg(order_by)
+  dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+  set.seed(seed)
+
+  # ---- deps
+  if (!requireNamespace("bayesplot", quietly = TRUE)) stop("Please install.packages('bayesplot')")
+  if (!requireNamespace("ggplot2", quietly = TRUE))   stop("Please install.packages('ggplot2')")
+  if (!requireNamespace("viridis", quietly = TRUE))   stop("Please install.packages('viridis')")
+  if (!requireNamespace("dplyr", quietly = TRUE))     stop("Please install.packages('dplyr')")
+
+  # ---- flatten to (family, param)
+  df <- do.call(rbind, lapply(names(picks), function(fam) {
+    pp <- unique(picks[[fam]])
+    if (!length(pp)) return(NULL)
+    data.frame(family = fam, param = pp, stringsAsFactors = FALSE)
+  }))
+  if (is.null(df) || nrow(df) == 0) return(invisible(NULL))
+
+  # order panels
+  df <- dplyr::arrange(df, if (order_by == "family") family else param, param)
+
+  per_page   <- ncol * rows_per_page
+  n_pages    <- ceiling(nrow(df) / per_page)
+  page_height <- max(6, rows_per_page * row_height + 1.0)
+  total_params <- nrow(df)
+
+  for (p in seq_len(n_pages)) {
+    idx_start <- (p - 1) * per_page + 1
+    idx_end   <- min(p * per_page, total_params)
+    slice     <- df[idx_start:idx_end, , drop = FALSE]
+    pars_page <- slice$param
+
+    # tidy trace data; relabel with "Family: param"
+    td <- bayesplot::mcmc_trace_data(fit, pars = pars_page)
+    key <- setNames(paste0(slice$family, ": ", slice$param), slice$param)
+    td$parameter <- key[td$parameter]
+    
+    # Thin for plotting only
+    thin_factor <- 5   # keep every 5th iteration
+    if (thin_factor > 1) {
+      td <- td[td$iteration %% thin_factor == 0, ]
+    }
+
+    # make chain a factor with stable ordering
+    td$chain <- factor(td$chain, levels = sort(unique(td$chain)))
+
+    show_legend <- if (legend_once) p == legend_on_page else TRUE
+
+    g <- ggplot2::ggplot(td, ggplot2::aes(
+      x = iteration, y = value,
+      color = chain, group = interaction(chain)
+    )) +
+      ggplot2::geom_line(alpha = 0.8, linewidth = 0.3) +
+      ggplot2::facet_wrap(
+        ~ parameter, ncol = ncol,
+        scales = if (free_y) "free_y" else "fixed"
+      ) +
+      ggplot2::labs(x = NULL, y = NULL, color = "Chain") +
+      viridis::scale_color_viridis(discrete = TRUE, option = "C", drop = FALSE) +
+      #ggplot2::ggtitle(sprintf(
+      #  "Trace plots for parameters with highest R-hat ",
+      #)) +
+      ggplot2::theme_minimal(base_size = 9) +
+      ggplot2::theme(
+        plot.title   = ggplot2::element_text(hjust = 0.5, size = 10),
+        strip.text   = ggplot2::element_text(size = 8),
+        axis.text    = ggplot2::element_text(size = 7),
+        legend.position = if (show_legend) "right" else "none",
+        panel.grid.minor = ggplot2::element_blank()
+      )
+
+    outfile <- file.path(outdir, sprintf("%s_p%d.pdf", file_stub, p))
+    grDevices::pdf(outfile, width = page_width, height = page_height,
+                   onefile = FALSE, useDingbats = FALSE)
+    print(g); grDevices::dev.off()
+  }
+
+  invisible(list(n_pages = n_pages, per_page = per_page))
+}
+
+```
+
+
+```{r}
+# worst-Rhat per family 
+family_regex <- list(
+  intercept = "^beta_Intercept(\\[|$)",
+  fixed     = "^theta_q(\\[|$)",
+  sigma_g   = "^stacked_sigma_b_g(\\[|$)",
+  sigma_s   = "^stacked_sigma_b_s(\\[|$)",
+  L_g       = "^L_g(\\[|$)",
+  L_s       = "^L_s(\\[|$)",
+  alpha     = "^log_alpha(\\[|$)"
+)
+
+pick_top_rhat_per_family <- function(fit, family_regex, top = 2) {
+  sm   <- rstan::summary(fit)$summary
+  vars <- rownames(sm)
+  
+  lapply(names(family_regex), function(nm) {
+    fam <- vars[grepl(family_regex[[nm]], vars)]
+    
+    # if family name starts with ^L (Cholesky), drop diagonals like L[3,3]
+    if (grepl("^\\^L", family_regex[[nm]])) {
+      fam <- fam[!grepl("\\[(\\d+),\\1\\]", fam)]  # remove i==j entries
+    }
+    
+    if (!length(fam)) {
+      character(0)
+    } else {
+      head(fam[order(sm[fam, "Rhat"], decreasing = TRUE)], top)
+    }
+  }) |> `names<-`(names(family_regex))
+}
+
+top_vars <- pick_top_rhat_per_family(fit, family_regex, top = 1)
+
+# Plot all families mixed: 2 columns × 3 rows per page (6 panels per page)
+plot_traces(
+  fit = fit,
+  picks = top_vars,
+  outdir = "figures/sysdimet",
+  file_stub = "trace_all",
+  ncol = 2,
+  rows_per_page = 4,
+  row_height = 1.5,
+  page_width = 8.0,
+  order_by = "family",
+  free_y = TRUE,
+  legend_once = FALSE,
+  legend_on_page = 1
+)
+
+```
+
+
+```{r}
+# ---- Posterior predictive p-values (RStan) ------------------------------
+# stats = any subset of: "mean","sd","q10","q50","q90","skewness","tail>q90","tail<q10"
+ppc_pvalues <- function(fit, Y_obs_mat,
+                        stats = c("mean","sd","q90","skewness"),
+                        tail_prob = 0.90) {
+  stopifnot(inherits(fit, "stanfit"))
+  ext <- rstan::extract(fit, pars = "Y_rep")
+  Yrep <- ext$Y_rep                    # [draws x v x n_tr]
+  draws <- dim(Yrep)[1]; v <- dim(Yrep)[2]; n_tr <- dim(Yrep)[3]
+  stopifnot(nrow(Y_obs_mat) == v, ncol(Y_obs_mat) == n_tr)
+
+  # define statistics
+  stat_fun <- list(
+    mean = function(x) mean(x),
+    sd   = function(x) sd(x),
+    q10  = function(x) as.numeric(stats::quantile(x, 0.10, names = FALSE)),
+    q50  = function(x) as.numeric(stats::quantile(x, 0.50, names = FALSE)),
+    q90  = function(x) as.numeric(stats::quantile(x, 0.90, names = FALSE)),
+    skewness = function(x) {
+      m <- mean(x); s <- sd(x); if (s == 0) 0 else mean(((x - m)/s)^3)
+    },
+    `tail>q90` = function(x) {
+      thr <- as.numeric(stats::quantile(x, tail_prob, names = FALSE)) # uses x’s own q90
+      mean(x > thr)   # proportion above model’s own q90
+    },
+    `tail<q10` = function(x) {
+      thr <- as.numeric(stats::quantile(x, 1 - tail_prob, names = FALSE))
+      mean(x < thr)
+    }
+  )
+  stats <- intersect(stats, names(stat_fun))
+  if (!length(stats)) stop("No valid stats requested.")
+
+  out <- lapply(seq_len(v), function(m) {
+    y_obs <- as.numeric(Y_obs_mat[m, ])
+    # vector of T_rep across draws for each requested stat
+    res <- lapply(stats, function(st) {
+      T_obs <- stat_fun[[st]](y_obs)
+      # apply over draws for response m
+      T_rep <- apply(Yrep[, m, , drop = FALSE], 1L, function(rr) stat_fun[[st]](rr))
+      p_right <- mean(T_rep >= T_obs)
+      p_two   <- min(1, 2 * min(p_right, 1 - p_right))
+      data.frame(statistic = st, T_obs = T_obs, p_right = p_right, p_two = p_two)
+    })
+    df <- do.call(rbind, res)
+    df$response <- paste0("resp", m)
+    df[, c("response","statistic","T_obs","p_right","p_two")]
+  })
+  do.call(rbind, out)
+}
+```
+
+```{r}
+
+stanDat <- readRDS("stanDat.rds")
+
+Y_obs_mat <- as.matrix(stanDat$Y)
+
+ppvals <- ppc_pvalues(fit, Y_obs_mat,
+                      stats = c("mean","sd","q90","skewness"))
+
+print(ppvals)
+
+```
+
