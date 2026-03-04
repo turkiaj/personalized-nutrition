@@ -1,47 +1,46 @@
-# Personalized Nutrition Recommendations Using a Bayesian Mixture Model of Concentration Constraints and Intake Preferences
+# Personalized Nutrition Using Hierarchical Bayesian Models
 
-## Supporting code for applying the proposed methodology
+## Research code for personalized diet inference and recommendation
 
-This repository provides the supporting computer code required to **apply the methodology proposed in the accompanying manuscript**, published in *Statistics in Medicine*, to new datasets and study settings.
+This repository contains the code, model implementations, and worked examples supporting the research on **personalized nutrition with Bayesian approach**.
 
-The core contribution of the manuscript is a Bayesian framework for personalized nutrition recommendations based on hierarchical mixture modeling of biochemical concentration constraints and dietary intake preferences. The code included here enables readers to:
+The central methodological contribution is a Bayesian framework for estimating individual-level dietary response effects from observational data and translating those estimates into practical, constraint-aware dietary recommendations.
 
--   specify and fit the proposed hierarchical Bayesian models to new data,
--   extract population-level and individual-level effects,
--   construct personalized constraint-aware dietary recommendations, and
--   generate posterior simulations for decision support.
+The repository includes:
 
-This repository contains the code and data required to **execute the Bayesian inference and recommendation workflow proposed in the manuscript**, presented as worked examples. The included analyses demonstrate how the methodology can be applied in practice and can be adapted directly to new patient groups or study cohorts by replacing the input data and data descriptions.
+-   hierarchical multivariate Gamma mixed models implemented in Stan,
+-   a Mixed-Effect Bayesian Network (MEBN) framework in R,
+-   worked examples demonstrating inference and personalization,
+-   model diagnostics and posterior predictive workflows.
 
-------------------------------------------------------------------------
+The code can be used to:
 
-## Repository snapshot and maintenance
+-   estimate population-level and individual-level dietary response effects,
+-   quantify uncertainty in personal nutrient–biomarker relationships,
+-   construct personalized dietary recommendations under concentration constraints,
+-   perform posterior simulations for decision support.
 
-This supplemental material represents a **snapshot of the repository** corresponding to the version used at the time of manuscript acceptance.
-
-The corresponding author maintains the repository at:
-
-> <https://github.com/turkiaj/personalized-nutrition>
-
-The snapshot provided is a **stripped, self-contained version** that contains all code and data required to execute the proposed methodology.
-
-Importantly, this snapshot does not include large Stan MCMC estimation outputs due to their size and computational cost. These model fits can be fully reproduced using the data, R code, and Stan models provided. Pre-estimated Stan model objects corresponding to the manuscript analyses can also be requested from the corresponding author.
-
-A small number of personal graphical model outputs are retained in the snapshot as illustrative examples of the method’s outputs.
+While the current notebooks reproduce published analyses, the structure is general and can be adapted to new datasets with compatible longitudinal or cross-sectional designs.
 
 ------------------------------------------------------------------------
 
-## Entry points and worked examples
+## Worked examples
 
-While the methodology can be applied programmatically using the shared R and Stan code, two RMarkdown notebooks are included as **worked examples** demonstrating end-to-end application of the method:
+Two RMarkdown notebooks demonstrate end-to-end application of the methodology:
 
 -   **`dialysis-diet-inference.Rmd`**\
-    Application of the method to a dialysis patient cohort
+    Application to a dialysis patient cohort (two-level hierarchical model)
 
 -   **`sysdimet-diet-inference.Rmd`**\
-    Application of the method to a pre-diabetic (Sysdimet) cohort
+    Application to a pre-diabetic cohort (single-level hierarchical model)
 
-These notebooks illustrate: - data preparation, - model specification, - posterior inference, - personalization, - and recommendation generation.
+The notebooks illustrate:
+
+-   data preparation,
+-   model specification in Stan,
+-   posterior inference,
+-   individual effect decomposition,
+-   construction of personalized recommendations.
 
 They can be adapted to new datasets by replacing the input data and data description files.
 
@@ -52,93 +51,118 @@ They can be adapted to new datasets by replacing the input data and data descrip
 ### Stan models
 
 -   **`diet/recommendation_model.stan`**\
-    Stan model used for posterior simulation and personalized diet recommendation\
-    (also provided as Supplemental Listing S3 in the manuscript)
+    Model used for posterior simulation and personalized recommendation
 
 -   **`mebn/BLMM_gamma_single_mv_published.stan`**\
-    Hierarchical single-level multivariate Gamma model\
-    (Sysdimet cohort; Supplemental Listing S1)
+    Hierarchical single-level multivariate Gamma model
 
 -   **`mebn/BLMM_gamma_two_level_grouping_published.stan`**\
-    Hierarchical two-level multivariate Gamma model\
-    (dialysis cohort; Supplemental Listing S2)
+    Hierarchical two-level multivariate Gamma model
 
-These models correspond exactly to those described in the Methods section of the manuscript and can be reused without modification for new datasets with compatible structure.
+These models correspond to the implementations used in the published articles and can be reused for new cohorts with compatible structure.
 
 ------------------------------------------------------------------------
 
-### Shared R function library
+### Shared R framework
 
 -   **`mebn/v3/MEBNv3.r`**
 
-This file implements the core Mixed-Effect Bayesian Network (MEBN) framework, including:
+Implements the Mixed-Effect Bayesian Network (MEBN) framework, including:
 
--   construction of hierarchical design matrices,
+-   hierarchical design matrix construction,
 -   parameter preparation for Stan,
 -   posterior extraction and summarization,
--   personalization and subject-level effect decomposition,
--   formulation of constrained recommendation problems,
--   and posterior simulation for decision support.
-
-Users applying the methodology to new data are expected to interact primarily with this file, together with the Stan models.
+-   individual-level personalization,
+-   constrained recommendation formulation,
+-   posterior simulation for decision support.
 
 ------------------------------------------------------------------------
 
-## Data and auxiliary outputs (examples)
+## Data and example outputs
 
-The repository includes example data and outputs to demonstrate usage:
+The repository includes example data and illustrative outputs:
 
--   **`data/`**\
-    Example observational datasets and data descriptions
+-   **`data/`** – example observational datasets
+-   **`models/`** – optional cache directory for fitted Stan models (`.rds`)
+-   **`diagnostics/`**, **`model_diagnostics.Rmd`** – model evaluation and posterior predictive checks
+-   **`graphs/`**, **`patient_summary/`** – example personalized outputs
+-   **`figures/`**, **`tables/`** – outputs generated by the notebooks
 
--   **`models/`**\
-    Optional cache directory for fitted Stan models (`.rds`)
-
--   **`diagnostics/`**, **`model_diagnostics.Rmd`**\
-    Tools and outputs for model diagnostics and posterior predictive checks
-
--   **`graphs/`**, **`patient_summary/`**\
-    Example graphical model representations and personalized summaries
-
--   **`figures/`**, **`tables/`**\
-    Outputs generated by the example notebooks
-
-These components are illustrative and not required for applying the method to new datasets.
+These are provided for demonstration and reproducibility.
 
 ------------------------------------------------------------------------
 
 ## Software requirements
 
-The methodology is implemented in **R (version 4.5)** and **Stan (version 2.37.0)**\
-<https://cran.r-project.org/>
+Implementation uses:
 
-The following R packages are required to run the example notebooks and apply the method:
+-   **R (≥ 4.5)**
+-   **Stan (≥ 2.32)**
 
--   **rstan** — <https://mc-stan.org/users/interfaces/rstan>\
--   **dplyr** — <https://cran.r-project.org/package=dplyr>\
--   **tidyr** — <https://cran.r-project.org/package=tidyr>\
--   **purrr** — <https://cran.r-project.org/package=purrr>\
--   **tibble** — <https://cran.r-project.org/package=tibble>\
--   **ggplot2** — <https://cran.r-project.org/package=ggplot2>\
--   **viridis** — <https://cran.r-project.org/package=viridis>\
--   **gridExtra** — <https://cran.r-project.org/package=gridExtra>\
--   **igraph** — <https://igraph.org/r>\
--   **knitr** — <https://cran.r-project.org/package=knitr>\
--   **kableExtra** — <https://cran.r-project.org/package=kableExtra>\
--   **stringr** — <https://cran.r-project.org/package=stringr>
+Required R packages include:
 
-Base R packages (e.g. `stats`) are not listed explicitly.
-
-------------------------------------------------------------------------
-
-## Notes for users applying the method to new data
-
--   The methodology is fully general and can be applied to new cohorts with comparable longitudinal or cross-sectional data.
--   Model fitting times depend on dataset size and hardware; hierarchical models may require several hours to fit.
--   Due to size and runtime, pre-estimated Stan model objects are not included in the journal snapshot but can be generated using the provided code.
+-   `rstan`
+-   `dplyr`
+-   `tidyr`
+-   `purrr`
+-   `tibble`
+-   `ggplot2`
+-   `viridis`
+-   `gridExtra`
+-   `igraph`
+-   `knitr`
+-   `kableExtra`
+-   `stringr`
 
 ------------------------------------------------------------------------
 
-## Notes on reproducibility
+## Applying the framework to new data
 
-The included RMarkdown notebooks reproduce all figures and tables reported in the manuscript, subject to Monte Carlo variability inherent in Bayesian sampling. Random seeds are set where applicable to promote consistency.
+The methodology is general and can be applied to new cohorts with:
+
+-   repeated dietary intake measurements,
+-   biomarker outcomes,
+-   group- or subject-level covariates.
+
+Model fitting time depends on dataset size and hardware; hierarchical multivariate models may require substantial computation time.
+
+------------------------------------------------------------------------
+
+## Reproducibility
+
+The included notebooks reproduce figures and tables from the published analyses (subject to Monte Carlo variability inherent in Bayesian sampling). Random seeds are set where applicable to promote consistency.
+
+------------------------------------------------------------------------
+
+## Published research
+
+This repository supports the following peer-reviewed publications:
+
+### 1. Personalized nutrition recommendations using hierarchical Bayesian modeling
+
+**Statistics in Medicine (2026)**\
+<https://onlinelibrary.wiley.com/doi/10.1002/sim.70427>
+
+Introduces a Bayesian framework that combines hierarchical multivariate Gamma models with constrained optimization to generate individualized dietary recommendations that simultaneously target multiple biomarkers.
+
+------------------------------------------------------------------------
+
+### 2. Estimating individual dietary response effects from observational data
+
+**PLOS ONE (2023)**\
+<https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0291153>
+
+Demonstrates how personal nutrient effects can be estimated from real-world observational data using hierarchical Bayesian modeling.
+
+------------------------------------------------------------------------
+
+### 3. Hierarchical modeling of diet–biomarker relationships
+
+**Scientific Reports (2021)**\
+<https://www.nature.com/articles/s41598-021-91437-3>
+
+Presents foundational multilevel modeling approaches for analyzing diet and blood biomarker associations.
+
+------------------------------------------------------------------------
+
+Additional publications, talks, and tutorials will be added over time.
